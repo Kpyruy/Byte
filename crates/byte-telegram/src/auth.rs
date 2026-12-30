@@ -6,7 +6,8 @@ mod saved_events;
 pub use login::{login, relogin};
 pub use saved::{ListenMode, listen, reconcile};
 pub use saved_events::{
-    Delivery, Outcome, PAGE, RECOVERY_GAP, SavedEvent, SavedRecovery, SavedRevision,
+    Delivery, Dialog, Outcome, PAGE, RECOVERY_GAP, SavedEvent, SavedRecovery, SavedRevision,
+    SendIntent,
 };
 
 use grammers_client::{
@@ -83,6 +84,10 @@ fn decode(bytes: &[u8]) -> Result<(i32, i64, MemorySession)> {
     data.dc_options.get_mut(&dc).ok_or(INVALID)?.auth_key =
         Some(bytes[17..].try_into().map_err(|_| INVALID)?);
     Ok((api_id, owner, data.into()))
+}
+
+pub fn saved_owner(bytes: &[u8]) -> Result<i64> {
+    decode(bytes).map(|(_, owner, _)| owner)
 }
 
 type Updates = tokio::sync::mpsc::Receiver<grammers_client::session::updates::UpdatesLike>;

@@ -1,5 +1,5 @@
 use super::{Result, Storage};
-use rusqlite::OptionalExtension;
+use rusqlite::{Connection, OptionalExtension};
 
 #[derive(Clone, Copy)]
 pub struct Stream {
@@ -9,30 +9,7 @@ pub struct Stream {
 
 impl Storage {
     pub fn advance(&self, stream: Stream, event_id: u64) -> Result<()> {
-        let event_id = i64::try_from(event_id)?;
-        if event_id == 0 {
-            return Err("event numbering starts at one".into());
-        }
-        self.call(move |db| {
-            let params = (stream.account_id, stream.source, event_id);
-            let changed = if event_id == 1 {
-                db.execute(
-                    "INSERT INTO cursors(account_id,source,position) VALUES(?1,?2,?3)
-                       ON CONFLICT(account_id,source) DO NOTHING",
-                    params,
-                )?
-            } else {
-                db.execute(
-                    "UPDATE cursors SET position=?3
-                        WHERE account_id=?1 AND source=?2 AND position=?3-1",
-                    params,
-                )?
-            };
-            if changed != 1 {
-                return Err("duplicate or non-contiguous event".into());
-            }
-            Ok(())
-        })
+        self.call(move |db| advance(db, stream, event_id))
     }
 
     pub fn cursor(&self, stream: Stream) -> Result<u64> {
@@ -57,4 +34,29 @@ impl Storage {
         self.shutdown()?;
         result
     }
+}
+
+pub(super) fn advance(db: &Connection, stream: Stream, event_id: u64) -> Result<()> {
+    let event_id = i64::try_from(event_id)?;
+    if event_id == 0 {
+        return Err("event numbering starts at one".into());
+    }
+    let params = (stream.account_id, stream.source, event_id);
+    let changed = if event_id == 1 {
+        db.execute(
+            "INSERT INTO cursors(account_id,source,position) VALUES(?1,?2,?3)
+                       ON CONFLICT(account_id,source) DO NOTHING",
+            params,
+        )?
+    } else {
+        db.execute(
+            "UPDATE cursors SET position=?3
+                        WHERE account_id=?1 AND source=?2 AND position=?3-1",
+            params,
+        )?
+    };
+    if changed != 1 {
+        return Err("duplicate or non-contiguous event".into());
+    }
+    Ok(())
 }

@@ -14,7 +14,7 @@ pub fn normalize(input: IncomingText) -> Message {
         event_id: input.event_id,
         origin: match input.origin {
             byte_telegram::Origin::User => Origin::User,
-            byte_telegram::Origin::Byte => Origin::Byte,
+            byte_telegram::Origin::Byte | byte_telegram::Origin::Module => Origin::Byte,
         },
         chat_id: input.chat_id,
         text: input.text,
@@ -23,9 +23,17 @@ pub fn normalize(input: IncomingText) -> Message {
 
 pub fn handle(owner: &Owner, input: IncomingText) -> Option<OutgoingText> {
     let event = normalize(input);
-    let reply = crate::dispatch::route(owner, &event)?;
+    let settings = crate::builtin::Settings::default();
+    let home = if owner.account_id == byte_telegram::fake::ACCOUNT_ID
+        && owner.author_id == byte_telegram::fake::OWNER_ID
+    {
+        byte_telegram::fake::CHAT_ID
+    } else {
+        owner.account_id
+    };
+    let (_, command) = crate::dispatch::route(owner, &event, settings.prefix, home, false)?;
     Some(OutgoingText {
         chat_id: event.chat_id,
-        text: reply.text,
+        text: crate::builtin::basic(command, settings, false)?,
     })
 }

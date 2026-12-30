@@ -3,7 +3,7 @@ use byte::{
     profile::Profile,
     storage::{Storage, Stream},
 };
-use byte_telegram::{IncomingText, OutgoingText, auth::ListenMode, fake};
+use byte_telegram::{auth::ListenMode, fake};
 use std::{
     env,
     ffi::OsString,
@@ -19,6 +19,8 @@ const USAGE: &str = "Usage: byte offline <message>
        byte init [data-dir]
        byte doctor [data-dir]
        byte queue [reconcile]
+       byte config [prefix <. | ! | /> | language <en | uk>]
+       byte acl <allow | deny> <private-user-id>
        byte run
        byte ping-once | listen
        byte login [--preview] | status | logout
@@ -54,6 +56,11 @@ pub fn run() -> ExitCode {
         }
         (Some(cmd @ ("login" | "status" | "logout")), []) => login::telegram(cmd),
         (Some("queue"), []) => queue_status(),
+        (Some("config"), []) => configure(None),
+        (Some("config"), [name, value]) => configure(Some((name, value))),
+        (Some("acl"), [action, peer]) if action == "allow" || action == "deny" => {
+            change_acl(action == "allow", peer)
+        }
         (Some("queue"), [action]) if action == "reconcile" => reconcile(),
         (Some("ping-once"), []) => listen(ListenMode::Once),
         (Some("listen"), []) => listen(ListenMode::Continuous),
@@ -109,12 +116,7 @@ fn run_offline() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .enable_io()
         .build()?;
     db.with_cursor_writer(|writer| {
-        runtime.block_on(process_lines(
-            writer,
-            stream,
-            position,
-            profile.max_line_bytes,
-        ))
+        runtime.block_on(process_lines(writer, position, profile.max_line_bytes))
     })
 }
 
@@ -129,7 +131,6 @@ fn read_line(input: &mut impl BufRead, limit: usize) -> io::Result<Option<String
 
 async fn process_lines(
     writer: &Storage,
-    stream: Stream,
     mut position: u64,
     limit: usize,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -164,8 +165,7 @@ async fn process_lines(
             }
         }
         position = position.checked_add(1).ok_or("event sequence exhausted")?;
-        let reply = offline_reply(line, position);
-        writer.advance(stream, position)?;
+        let reply = writer.apply_stdin(position, line)?;
         if let Some(reply) = reply {
             writeln!(out, "{reply}")?;
             out.flush()?;
@@ -184,6 +184,7 @@ fn listen(mode: ListenMode) -> Result<(), Box<dyn std::error::Error + Send + Syn
         .load_session(&profile.session_key(false)?)?
         .ok_or("missing session")?;
     db.upgrade()?;
+    let (prefix, _) = db.command_settings()?;
     byte_telegram::auth::listen(
         &bytes,
         &db,
@@ -194,11 +195,11 @@ fn listen(mode: ListenMode) -> Result<(), Box<dyn std::error::Error + Send + Syn
             }
             ListenMode::Continuous => {
                 eprintln!(
-                    "Byte · Listening for .ping, .help and .version in Saved Messages. Press Ctrl+C to stop."
+                    "Byte · Listening. Send {prefix}help in Saved Messages. Press Ctrl+C to stop."
                 )
             }
         },
-        route_saved,
+        prefix,
     )?;
     match mode {
         ListenMode::Once => println!("Byte · Sent pong to Saved Messages."),
@@ -207,19 +208,50 @@ fn listen(mode: ListenMode) -> Result<(), Box<dyn std::error::Error + Send + Syn
     Ok(())
 }
 
-fn route_saved(id: i64, input: IncomingText) -> Option<OutgoingText> {
-    handle(
-        &Owner {
-            account_id: id,
-            author_id: id,
-        },
-        input,
-    )
+fn configure(
+    change: Option<(&OsString, &OsString)>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let profile = Profile::from_env()?;
+    if let Some((name, value)) = change {
+        let name = name.to_str().ok_or("expected a UTF-8 setting")?;
+        let value = value.to_str().ok_or("expected a UTF-8 value")?;
+        let _lock = profile.lock()?;
+        profile.open()?.set_command_setting(name, value)?;
+        println!("Updated command settings.");
+    } else {
+        let (prefix, language) = profile.open()?.command_settings()?;
+        println!("Prefix {prefix}  Language {language}");
+    }
+    Ok(())
+}
+
+fn change_acl(
+    allowed: bool,
+    peer: &OsString,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let peer = peer
+        .to_str()
+        .and_then(|value| value.parse::<i64>().ok())
+        .filter(|&peer| peer > 0)
+        .ok_or("expected a positive private user ID")?;
+    let profile = Profile::from_env()?;
+    let _lock = profile.lock()?;
+    let db = profile.open()?;
+    if !db.has_session()? {
+        return Err("sign in with byte login first".into());
+    }
+    let bytes = db
+        .load_session(&profile.session_key(false)?)?
+        .ok_or("missing session")?;
+    let owner = byte_telegram::auth::saved_owner(&bytes)?;
+    db.set_dialog_access(owner, peer, allowed)?;
+    println!("Updated private dialog access.");
+    Ok(())
 }
 
 fn queue_status() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let status = Profile::from_env()?.open()?.queue_status()?;
-    println!("Byte {} · Saved Messages queue", env!("CARGO_PKG_VERSION"));
+    println!("Byte {} · Reply queue", env!("CARGO_PKG_VERSION"));
     println!(
         "Pending: {}  Unconfirmed: {}  Rejected: {}",
         status.pending, status.uncertain, status.rejected
@@ -260,7 +292,7 @@ fn reconcile() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .load_session(&profile.session_key(false)?)?
         .ok_or("missing session")?;
     db.upgrade()?;
-    let matched = byte_telegram::auth::reconcile(&bytes, &db, route_saved)?;
+    let matched = byte_telegram::auth::reconcile(&bytes, &db)?;
     let after = db.queue_status()?;
     if status.recovery_gaps > after.recovery_gaps {
         println!("Saved Messages history verified from the last checkpoint.");

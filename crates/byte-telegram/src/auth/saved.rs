@@ -1,20 +1,23 @@
 use super::limits::{read, transient, wait};
-use super::saved_events::{Delivery, Outcome, PAGE, RECOVERY_GAP, SavedEvent, SavedRevision};
+use super::saved_events::{
+    Delivery, Dialog, Outcome, PAGE, RECOVERY_GAP, SavedEvent, SavedRevision,
+};
 use super::{Result, connected, decode, error, get_owner, timed, verify_owner};
-use crate::{IncomingText, Origin, OutgoingText};
+use crate::{IncomingText, Origin};
 use grammers_client::{
     Client, InvocationError,
     sender::UpdatesConfiguration,
+    session::types::PeerId,
     tl::{
         Identifiable,
         enums::messages::Messages,
-        enums::{Message, Peer, Update},
+        enums::{Message, Peer, Update, User},
         functions::{
-            messages::{GetHistory, SendMessage},
+            messages::{GetHistory, GetMessages, SendMessage},
             updates::{GetChannelDifference, GetDifference, GetState},
             users::GetUsers,
         },
-        types::{InputPeerSelf, InputReplyToMessage},
+        types::{InputMessageId, InputPeerSelf, InputPeerUser, InputReplyToMessage},
     },
 };
 use std::{pin::Pin, time::Duration};
@@ -27,29 +30,100 @@ fn is_owner(peer: &Peer, owner: i64) -> bool {
     matches!(peer, Peer::User(user) if user.user_id == owner)
 }
 
-fn direct(owner: i64, message: &Message) -> Option<&grammers_client::tl::types::Message> {
+fn plain(message: &Message) -> Option<&grammers_client::tl::types::Message> {
     let Message::Message(msg) = message else {
         return None;
     };
+    (msg.id > 0
+        && msg.fwd_from.is_none()
+        && msg.via_bot_id.is_none()
+        && msg.via_business_bot_id.is_none()
+        && msg.guestchat_via_from.is_none()
+        && !msg.from_scheduled
+        && msg.media.is_none()
+        && msg.edit_date.is_none())
+    .then_some(msg)
+}
+
+fn direct(owner: i64, message: &Message) -> Option<&grammers_client::tl::types::Message> {
+    let msg = plain(message)?;
     // A self-chat message can omit from_id and need not carry the outgoing flag.
-    if msg.id <= 0
-        || !is_owner(&msg.peer_id, owner)
-        || msg.from_id.as_ref().is_some_and(|p| !is_owner(p, owner))
-        || msg
+    (is_owner(&msg.peer_id, owner)
+        && msg
+            .from_id
+            .as_ref()
+            .is_none_or(|peer| is_owner(peer, owner))
+        && msg
             .saved_peer_id
             .as_ref()
-            .is_some_and(|p| !is_owner(p, owner))
-        || msg.fwd_from.is_some()
-        || msg.via_bot_id.is_some()
-        || msg.via_business_bot_id.is_some()
-        || msg.guestchat_via_from.is_some()
-        || msg.from_scheduled
-        || msg.media.is_some()
-        || msg.edit_date.is_some()
+            .is_none_or(|peer| is_owner(peer, owner)))
+    .then_some(msg)
+}
+
+fn private_input(owner: i64, message: &Message) -> Option<IncomingText> {
+    let msg = plain(message)?;
+    let Peer::User(peer) = &msg.peer_id else {
+        return None;
+    };
+    if !msg.out
+        || peer.user_id <= 0
+        || peer.user_id == owner
+        || msg.saved_peer_id.is_some()
+        || msg
+            .from_id
+            .as_ref()
+            .is_some_and(|author| !is_owner(author, owner))
     {
         return None;
     }
-    Some(msg)
+    Some(IncomingText {
+        account_id: owner,
+        author_id: owner,
+        chat_id: peer.user_id,
+        event_id: msg.id as u64,
+        origin: Origin::User,
+        text: msg.message.clone(),
+    })
+}
+
+async fn private_peer(client: &Client, owner: i64, input: &IncomingText) -> Result<Option<Dialog>> {
+    let id = i32::try_from(input.event_id).map_err(|_| "invalid event ID")?;
+    let request = GetMessages {
+        id: vec![InputMessageId { id }.into()],
+    };
+    let (messages, users) = match read(GetMessages::CONSTRUCTOR_ID, async || {
+        client.invoke(&request).await
+    })
+    .await?
+    {
+        Messages::Messages(page) => (page.messages, page.users),
+        Messages::Slice(page) => (page.messages, page.users),
+        _ => return Ok(None),
+    };
+    Ok(verified_private_peer(owner, input, &messages, &users))
+}
+
+fn verified_private_peer(
+    owner: i64,
+    input: &IncomingText,
+    messages: &[Message],
+    users: &[User],
+) -> Option<Dialog> {
+    let [message] = messages else { return None };
+    let direct = private_input(owner, message)?;
+    if direct.event_id != input.event_id
+        || direct.chat_id != input.chat_id
+        || direct.text != input.text
+    {
+        return None;
+    }
+    users.iter().find_map(|user| {
+        let User::User(user) = user else { return None };
+        (user.id == input.chat_id && !user.min).then_some(Dialog {
+            id: user.id,
+            access_hash: user.access_hash?,
+        })
+    })
 }
 
 fn is_command(text: &str) -> bool {
@@ -156,8 +230,8 @@ async fn checked_page(
     for (first, second) in page.iter().zip(other) {
         if first.id() != second.id()
             || saved_revision(owner, first)? != saved_revision(owner, &second)?
-            || command(owner, after, first).map(|event| event.text)
-                != command(owner, after, &second).map(|event| event.text)
+            || direct(owner, first).map(|msg| &msg.message)
+                != direct(owner, &second).map(|msg| &msg.message)
         {
             return Err(RECOVERY_GAP);
         }
@@ -172,29 +246,12 @@ fn latest_id(owner: i64, page: Vec<Message>) -> Result<i32> {
     Ok(page_keys(owner, 0, page)?.first().map_or(0, Message::id))
 }
 
-fn classify(
-    owner: i64,
-    after: i32,
-    message: &Message,
-    route: &impl Fn(i64, IncomingText) -> Option<OutgoingText>,
-) -> Result<SavedEvent> {
-    let kind = command(owner, after, message)
-        .map(|event| {
-            let kind = match event.text.as_str() {
-                ".ping" => ".ping",
-                ".help" => ".help",
-                _ => ".version",
-            };
-            route(owner, event)
-                .filter(|reply| reply.chat_id == owner && !is_command(&reply.text))
-                .map(|_| kind)
-                .ok_or("command rejected")
-        })
-        .transpose()?;
+fn classify(owner: i64, message: &Message) -> Result<SavedEvent> {
     Ok(SavedEvent {
         id: message.id(),
         revision: saved_revision(owner, message)?,
-        command: kind,
+        command: None,
+        input: direct(owner, message).map(|msg| msg.message.clone()),
     })
 }
 
@@ -308,13 +365,20 @@ async fn send_reply(
     id: i32,
     invoke: impl AsyncFnOnce(SendMessage) -> grammers_client::Result<()>,
 ) -> Result<bool> {
-    let Some((random_id, message)) = queue.claim(owner, id)? else {
+    let Some(intent) = queue.claim(owner, id)? else {
         return Ok(false);
     };
     let request = SendMessage {
-        peer: InputPeerSelf {}.into(),
-        message,
-        random_id,
+        peer: match intent.peer {
+            Some(peer) => InputPeerUser {
+                user_id: peer.id,
+                access_hash: peer.access_hash,
+            }
+            .into(),
+            None => InputPeerSelf {}.into(),
+        },
+        message: intent.text,
+        random_id: intent.random_id,
         no_webpage: true,
         silent: false,
         background: false,
@@ -354,7 +418,7 @@ async fn send_reply(
         Ok(Err(InvocationError::Rpc(e))) => {
             if let Some(seconds) = wait(&e, SendMessage::CONSTRUCTOR_ID) {
                 queue.finish(owner, id, Outcome::Wait(seconds))?;
-                eprintln!("Telegram · Saved Messages send paused for {seconds}s.");
+                eprintln!("Telegram · Reply send paused for {seconds}s.");
                 return Err(
                     "Telegram send limit reached. Pending reply saved for the next listen run",
                 );
@@ -397,7 +461,6 @@ async fn recover_page(
     after: i32,
     repair: bool,
     latest: i32,
-    route: &impl Fn(i64, IncomingText) -> Option<OutgoingText>,
     fetch: impl AsyncFnMut(GetHistory) -> Result<Vec<Message>>,
 ) -> Result<i32> {
     let state = queue.recovery(owner)?;
@@ -413,7 +476,7 @@ async fn recover_page(
     let next = page.last().map_or(after, Message::id);
     let events = page
         .iter()
-        .map(|message| classify(owner, after, message, route))
+        .map(|message| classify(owner, message))
         .collect::<Result<Vec<_>>>()?;
     if let Err(err) = queue.ingest(owner, after, &events, repair, latest) {
         if err == RECOVERY_GAP {
@@ -424,11 +487,7 @@ async fn recover_page(
     Ok(next)
 }
 
-pub fn reconcile(
-    bytes: &[u8],
-    queue: &impl Delivery,
-    route: impl Fn(i64, IncomingText) -> Option<OutgoingText>,
-) -> Result<usize> {
+pub fn reconcile(bytes: &[u8], queue: &impl Delivery) -> Result<usize> {
     let (api_id, owner, session) = decode(bytes)?;
     connected(api_id, session, async move |client, _, _, _| {
         let me = read(GetUsers::CONSTRUCTOR_ID, async || get_owner(client).await).await?;
@@ -453,7 +512,7 @@ pub fn reconcile(
                 queue.observe(owner, latest)?;
             }
             while queue.recovery(owner)?.blocked {
-                after = recover_page(queue, owner, after, true, latest, &route, async |request| {
+                after = recover_page(queue, owner, after, true, latest, async |request| {
                     history(client, request).await
                 })
                 .await?;
@@ -491,7 +550,7 @@ pub fn listen(
     queue: &impl Delivery,
     mode: ListenMode,
     ready: impl FnOnce(),
-    route: impl Fn(i64, IncomingText) -> Option<OutgoingText>,
+    prefix: char,
 ) -> Result<()> {
     let (api_id, owner, session) = decode(bytes)?;
     if queue.recovery(owner)?.blocked {
@@ -552,13 +611,11 @@ pub fn listen(
                 async |after| saved_messages(client, Some(after)).await,
                 async |event| {
                     let id = i32::try_from(event.event_id).map_err(|_| "invalid event ID")?;
-                    route(owner, event)
-                        .filter(|reply| reply.chat_id == owner && reply.text == "pong")
-                        .ok_or("command rejected")?;
                     queue.once(owner, SavedEvent {
                         id,
                         revision: SavedRevision::New,
                         command: Some(".ping"),
+                        input: None,
                     })?;
                     one_shot_sent(send(client, queue, owner, id).await?)
                 },
@@ -581,7 +638,7 @@ pub fn listen(
             let next = tokio::select! {
                 biased;
                 result = &mut stop => return result,
-                next = recover_page(queue, owner, after, false, latest, &route, async |request| history(client, request).await) => next?,
+                next = recover_page(queue, owner, after, false, latest, async |request| history(client, request).await) => next?,
             };
             let advanced = next > after;
             after = next;
@@ -606,12 +663,19 @@ pub fn listen(
                 sleep_until(next_update).await;
                 loop {
                     match stream.next_raw().await {
-                        Ok((Update::NewMessage(update), _, _)) => {
-                            if let Some(event) = command(owner, after, &update.message) {
-                                let id = i32::try_from(event.event_id)
-                                    .map_err(|_| "invalid event ID")?;
-                                queue.require(owner, id, false)?;
-                                return Ok::<(), &str>(());
+                        Ok((Update::NewMessage(update), _, peers)) => {
+                            if let Some(message) = direct(owner, &update.message)
+                                && message.id > after
+                                && message.message.starts_with(prefix)
+                            {
+                                queue.require(owner, message.id, false)?;
+                                return Ok::<_, &str>(None);
+                            }
+                            if let Some(input) = private_input(owner, &update.message)
+                                && input.text.starts_with(prefix)
+                                && queue.dialog_allowed(owner, input.chat_id)?
+                            {
+                                return Ok(Some((input, peers)));
                             }
                         }
                         Ok((Update::EditMessage(update), _, _))
@@ -621,24 +685,40 @@ pub fn listen(
                             ) =>
                         {
                             queue.edit(owner, update.message.id(), update.pts)?;
-                            return Ok(());
+                            return Ok(None);
                         }
                         Ok(_) => {}
                         Err(err) => {
                             let delay = updates_retry(&err).ok_or_else(|| error(err))?;
                             next_update = Instant::now() + delay;
-                            return Ok(());
+                            return Ok(None);
                         }
                     }
                 }
             };
-            tokio::select! {
+            let candidate = tokio::select! {
                 biased;
                 result = &mut stop => return result,
-                result = timeout(Duration::from_secs(30), wake) => {
-                    if let Ok(result) = result {
-                        result?;
-                    }
+                result = timeout(Duration::from_secs(30), wake) => result.ok().transpose()?.flatten(),
+            };
+            if let Some((input, peers)) = candidate {
+                let found = tokio::select! {
+                    biased;
+                    result = &mut stop => return result,
+                    found = async {
+                        let peer = PeerId::user(input.chat_id).ok_or("invalid private Telegram peer")?;
+                        if let Some(reference) = peers.get_ref(peer).await
+                            .map_err(|_| "cannot resolve private Telegram peer")?
+                            && reference.id == peer && reference.auth.hash() != 0
+                        {
+                            Ok(Some(Dialog { id: input.chat_id, access_hash: reference.auth.hash() }))
+                        } else {
+                            private_peer(client, owner, &input).await
+                        }
+                    } => found?,
+                };
+                if let Some(peer) = found {
+                    queue.dialog(owner, peer, input)?;
                 }
             }
             latest = tokio::select! {

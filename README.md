@@ -14,7 +14,7 @@ cargo run --locked --offline -p byte -- offline .ping
 # pong
 ```
 
-Pass the entire message as one argument. The exact commands `.ping`,
+Pass the entire message as one argument. In the stateless offline preview, `.ping`,
 `.help` and `.version` return a connectivity check, the command list and
 the application version. Other messages produce no output.
 
@@ -40,9 +40,9 @@ values stop startup without printing the supplied value.
 
 `run` numbers input lines across restarts. Settings, sessions, delivery
 records and cursors share a bounded queue and one SQLite worker per open
-store. It commits each input position before `run` prints a reply. No input
-text is stored. A write failure stops the run. A crash after commit can lose the printed reply. Re-entering a line creates a new
-event.
+store. It commits each input position and any note change together before printing
+a reply. A write failure stops the run. A crash after commit can lose the
+printed reply. Re-entering a line creates a new event.
 
 ```sh
 byte init
@@ -63,7 +63,7 @@ target/debug/byte doctor "$root/restored"
 ```
 
 `init` creates a SQLite settings database in WAL mode or checks an existing
-one and upgrades older schemas to v6 in a transaction. Run `init` before
+one and upgrades older schemas to v7 in a transaction. Run `init` before
 using `run` with an older profile. `doctor` checks permissions, schema
 version, WAL mode and database integrity. It prints `ok` on success. Directories require mode 0700 and
 database files require 0600.
@@ -71,7 +71,8 @@ database files require 0600.
 `backup` uses SQLite's online backup API to write a standalone
 `backup.sqlite3` including committed WAL changes. `restore` creates a
 separate `byte.sqlite3`. Neither command overwrites an existing destination
-database. Use trusted snapshots only. Settings remain unencrypted.
+database. Use trusted snapshots only. Settings, ACL entries, delivery metadata
+and notes remain unencrypted.
 The offline command does not read or write this database.
 
 ## Telegram account
@@ -115,19 +116,58 @@ record after confirmation or a recognized revocation. A timeout or network
 error leaves the local record in place. If logout times out, check Telegram
 Settings → Devices before retrying.
 
-## Saved Messages
+## Commands and private notes
 
-After login, run `target/debug/byte listen` to keep listening until Ctrl+C or SIGTERM.
-Send `.ping`, `.help` or `.version` in Saved Messages from another Telegram
-client on the same account. Byte replies directly to the original message. It ignores
-edits, forwards, bot-mediated messages and other chats. Both listening modes
-finish an in-flight send before stopping. Any later pending replies are
-left in the queue.
+`byte config` shows the current prefix and command language. The defaults
+are `.` and English. Stop the listener or local runner before changing
+settings. Use `byte config prefix '.'`, `byte config prefix '!'` or
+`byte config prefix '/'`, and `byte config language en` or
+`byte config language uk`. The chosen prefix and language apply to `run`
+and `listen`. The stateless `offline` preview uses the defaults.
+
+Send commands on the owner account in Saved Messages, or enter one command
+per line in `byte run`. The local runner stores its own notes separately
+from Telegram. With the default prefix, these commands are available.
+
+| Command | Result |
+| --- | --- |
+| `.ping` | Check connectivity |
+| `.help` | Show available commands |
+| `.version` | Show Byte's version |
+| `.queue` | Show reply counts for the current Telegram account |
+| `.note add <text>` | Save a note and return its ID |
+| `.note find <text>` | Find up to 20 note IDs by a case-sensitive substring |
+| `.note read <id>` | Read a note by ID |
+| `.note delete <id>` | Delete a note by ID |
+
+Notes are limited to 1,024 per store and owner, with 2,048 UTF-8 bytes per
+note. Enter only note text you intend to store in the private SQLite
+profile and its backups. Reading a note in Saved Messages sends its text
+back to Saved Messages.
+
+After login, `byte listen` listens until Ctrl+C or SIGTERM. It replies to
+the original message. Groups, channels, messages from other people, edits,
+forwards and bot-mediated commands do not execute. Both listening modes
+finish an in-flight send before stopping and retain later pending replies.
+
+### Allowed private dialogs
+
+Private dialogs are off by default. With the listener stopped, use
+`byte acl allow <private-user-id>` to enable `ping`, `help` and `version`
+for your own outgoing messages to that Telegram user. Byte binds the
+permission to the saved Telegram account. It replies in the same dialog.
+The peer cannot invoke commands. Notes, queue diagnostics and configuration
+are unavailable in these dialogs. Use `byte acl deny <private-user-id>`
+to revoke access and cancel any pending replies to that dialog. Both ACL
+commands run locally. Commands in these dialogs are accepted from the live
+update stream only, so they can be missed while the listener is stopped.
+
+### Saved Messages delivery
 
 The first listen starts at the latest message ID. Later runs resume from the
 last saved position and may reply to commands sent while Byte was offline.
-New commands and edits in the live stream wake the listener, which also checks history every 30
-seconds of inactivity. Byte requests up to 32 newer messages at a time and
+New commands and edits in the live stream wake the listener. It also checks
+history every 30 seconds of inactivity. Byte requests up to 32 newer messages at a time and
 compares that page with a bounded read back from its last ID. It commits each
 verified page to a local inbox together with its history checkpoint. It then
 records the reply intent and completes the inbox event in one transaction
@@ -137,7 +177,7 @@ This checkpoint covers the Saved Messages history Byte can still read.
 Deleted messages and edits made while Byte was offline may be unavailable.
 Byte records observed live edits separately and ignores them for command
 dispatch. The listener does not resume a general Telegram update cursor
-across restarts or process other chats.
+across restarts.
 
 Run `target/debug/byte queue` to see the local profile's inbox backlog,
 pending, unconfirmed and rejected reply counts, and the longest remaining
@@ -153,16 +193,18 @@ Restart the listener after a successful history check. Reconciliation
 also checks up to 100 recent Saved Messages for unconfirmed replies. A
 reply must link directly to the original message and match the expected
 text for the signed-in account. An identical manual reply can also match.
-Older, edited or unlinked responses may need manual review. Reconciliation
-sends nothing.
+Older, edited or unlinked responses and unconfirmed private-dialog
+sends need manual review. Reconciliation sends nothing.
 
-SQLite stores the command kind, event identifiers, random request IDs,
-timestamps and delivery states as unencrypted metadata. Message text is
-never stored in the inbox or outbox. Both listening modes share the reply
-queue. Up to 64 replies can be pending per account. The inbox and reply queue
-are each limited to 8,192 records per profile. Completed and rejected
-records covered by the continuous checkpoint are eligible for cleanup
-after seven days, or earlier when space is needed. Byte stops safely if
+SQLite stores event identifiers, random request IDs, timestamps and delivery
+states as unencrypted metadata. It keeps accepted command arguments until
+processing and generated replies until confirmation or rejection. This can
+include note text. Ordinary chat messages are not stored. Both listening
+modes share the reply queue. Up to 64 replies can be pending per account.
+The inbox and reply queue are each limited to 8,192 records per profile. Completed and rejected
+records covered by the Saved Messages checkpoint or the last accepted
+command ID for their private dialog are eligible for cleanup after seven
+days, or earlier when space is needed. Byte stops safely if
 it cannot make space without dropping unfinished work.
 
 History reads and owner checks retry twice on transient failures or Telegram

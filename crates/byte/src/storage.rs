@@ -1,3 +1,4 @@
+mod commands;
 mod cursor;
 mod delivery;
 mod session;
@@ -46,6 +47,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0004_delivery.sql"),
     include_str!("../migrations/0005_command_kind.sql"),
     include_str!("../migrations/0006_saved_inbox.sql"),
+    include_str!("../migrations/0007_commands.sql"),
 ];
 
 fn migrate(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
@@ -83,6 +85,12 @@ fn validate(db: &Connection) -> Result<()> {
         db.prepare("SELECT account,source,message_id,revision,kind,completed_at FROM saved_inbox")?;
         db.prepare("SELECT account,required_id,target_id,blocked FROM saved_recovery")?;
         db.prepare("SELECT completed_at FROM saved_ping")?;
+    }
+    if version >= 7 {
+        db.prepare("SELECT scope, account, id, body FROM notes")?;
+        db.prepare("SELECT account, peer_id, allowed, last_id FROM dialog_acl")?;
+        db.prepare("SELECT account, message_id, command FROM saved_command")?;
+        db.prepare("SELECT account, message_id, body, peer_id, peer_hash FROM saved_reply")?;
     }
     let status: String = db.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
     if status != "ok" {

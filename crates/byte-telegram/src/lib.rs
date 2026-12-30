@@ -4,6 +4,7 @@ pub mod auth;
 pub enum Origin {
     User,
     Byte,
+    Module,
 }
 
 #[derive(Debug)]
@@ -26,6 +27,7 @@ pub mod fake {
     use super::{IncomingText, Origin, OutgoingText};
 
     pub const ACCOUNT_ID: i64 = 10;
+    pub const CHAT_ID: i64 = 1;
     pub const OWNER_ID: i64 = 20;
 
     pub fn incoming(text: String) -> IncomingText {
@@ -34,7 +36,7 @@ pub mod fake {
             author_id: OWNER_ID,
             event_id: 1,
             origin: Origin::User,
-            chat_id: 1,
+            chat_id: CHAT_ID,
             text,
         }
     }
