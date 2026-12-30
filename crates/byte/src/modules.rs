@@ -1,0 +1,163 @@
+//! Verification of signed local module packages before they reach a worker.
+use crate::{dispatch, storage::Result};
+use byte_protocol::module_abi;
+use openssl::{
+    pkey::{Id, PKey},
+    sha::sha256,
+    sign::Verifier,
+};
+use std::{fs::File, io::Read, os::unix::fs::OpenOptionsExt, path::Path};
+
+pub const MAX_BINDINGS: usize = 64;
+pub const MAX_ARTIFACT: usize = 256 * 1024;
+const MAX_PACKAGE: usize = 18 + module_abi::MAX_NAME + 32 + MAX_ARTIFACT + 64;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Rights(u8);
+
+impl Rights {
+    pub const NONE: Self = Self(0);
+
+    pub fn read(self) -> bool {
+        self.0 & 1 != 0
+    }
+
+    pub fn write(self) -> bool {
+        self.0 & 2 != 0
+    }
+
+    pub fn diff(self, next: Self) -> String {
+        let changes = ["record.read", "record.write"]
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, right)| {
+                let bit = 1 << index;
+                let mark = match (self.0 & bit != 0, next.0 & bit != 0) {
+                    (false, true) => '+',
+                    (true, false) => '-',
+                    (true, true) => '=',
+                    (false, false) => return None,
+                };
+                Some(format!("{mark}{right}"))
+            })
+            .collect::<Vec<_>>();
+        if changes.is_empty() {
+            "none".into()
+        } else {
+            changes.join(" ")
+        }
+    }
+}
+
+pub struct Package {
+    bytes: Vec<u8>,
+    wasm_start: usize,
+    name: String,
+    version: u32,
+    schema: u16,
+    rights: Rights,
+    publisher: [u8; 32],
+}
+
+pub fn valid_name(name: &str) -> bool {
+    (1..=module_abi::MAX_NAME).contains(&name.len())
+        && name.as_bytes()[0].is_ascii_lowercase()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !dispatch::reserved(name)
+        && !matches!(name, "echo" | "module")
+}
+
+impl Package {
+    pub fn read(path: &Path) -> Result<Self> {
+        // Avoid blocking on pipes and devices supplied in place of a package.
+        let file = File::options()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err("expected a regular module package file".into());
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_PACKAGE as u64 + 1).read_to_end(&mut bytes)?;
+        Self::verify(bytes)
+    }
+
+    pub fn verify(bytes: Vec<u8>) -> Result<Self> {
+        let invalid = "invalid module package";
+        if bytes.len() > MAX_PACKAGE {
+            return Err("module package exceeds size limit".into());
+        }
+        let (signed, signature) = bytes.split_at(bytes.len().checked_sub(64).ok_or(invalid)?);
+        let (header, content) = signed.split_first_chunk::<18>().ok_or(invalid)?;
+        let schema = u16::from_le_bytes([header[10], header[11]]);
+        let version = u32::from_le_bytes([header[12], header[13], header[14], header[15]]);
+        let rights = Rights(header[16]);
+        let name_len = usize::from(header[17]);
+        if &header[..8] != b"BYTEMOD1"
+            || [header[8], header[9]] != module_abi::VERSION.to_le_bytes()
+            || version == 0
+            || schema == 0
+            || rights.0 & !3 != 0
+        {
+            return Err("unsupported module manifest".into());
+        }
+        let (name, payload) = content.split_at_checked(name_len).ok_or(invalid)?;
+        let name = std::str::from_utf8(name).map_err(|_| invalid)?;
+        if !valid_name(name) {
+            return Err("invalid or reserved module command name".into());
+        }
+        let (publisher, wasm) = payload.split_first_chunk::<32>().ok_or(invalid)?;
+        if wasm.is_empty() || wasm.len() > MAX_ARTIFACT {
+            return Err("invalid module artifact size".into());
+        }
+        let key = PKey::public_key_from_raw_bytes(publisher, Id::ED25519)?;
+        if !Verifier::new_without_digest(&key)?.verify_oneshot(signature, signed)? {
+            return Err("invalid module package signature".into());
+        }
+        Ok(Self {
+            name: name.into(),
+            version,
+            schema,
+            rights,
+            publisher: *publisher,
+            wasm_start: 18 + name_len + 32,
+            bytes,
+        })
+    }
+
+    pub fn digest(&self) -> String {
+        self.fingerprint()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    pub fn fingerprint(&self) -> [u8; 32] {
+        sha256(&self.bytes)
+    }
+
+    pub fn wasm(&self) -> &[u8] {
+        &self.bytes[self.wasm_start..self.bytes.len() - 64]
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+    pub fn version(&self) -> u32 {
+        self.version
+    }
+    pub fn schema(&self) -> u16 {
+        self.schema
+    }
+    pub fn rights(&self) -> Rights {
+        self.rights
+    }
+    pub(crate) fn publisher(&self) -> &[u8; 32] {
+        &self.publisher
+    }
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}

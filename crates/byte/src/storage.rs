@@ -1,11 +1,13 @@
 mod commands;
 mod cursor;
 mod delivery;
+mod installed_modules;
 pub(crate) mod module_kv;
 mod session;
 mod writer;
 pub use cursor::Stream;
 pub use delivery::QueueStatus;
+pub use installed_modules::{ModuleAction, ModuleCall};
 pub use session::SessionKey;
 pub use writer::Storage;
 
@@ -49,6 +51,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0005_command_kind.sql"),
     include_str!("../migrations/0006_saved_inbox.sql"),
     include_str!("../migrations/0007_commands.sql"),
+    include_str!("../migrations/0008_modules.sql"),
 ];
 
 fn migrate(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
@@ -92,6 +95,11 @@ fn validate(db: &Connection) -> Result<()> {
         db.prepare("SELECT account, peer_id, allowed, last_id FROM dialog_acl")?;
         db.prepare("SELECT account, message_id, command FROM saved_command")?;
         db.prepare("SELECT account, message_id, body, peer_id, peer_hash FROM saved_reply")?;
+    }
+    if version >= 8 {
+        db.prepare("SELECT key, revoked FROM module_publishers")?;
+        db.prepare("SELECT name, publisher FROM module_pins")?;
+        db.prepare("SELECT name, staged, active, enabled, schema, record, prior, prior_record FROM local_modules")?;
     }
     let status: String = db.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
     if status != "ok" {

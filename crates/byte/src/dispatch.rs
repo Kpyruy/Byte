@@ -55,6 +55,10 @@ pub(crate) fn parse(text: &str) -> Option<Command<'_>> {
     }
 }
 
+pub(crate) fn reserved(name: &str) -> bool {
+    name == "note" || parse(name).is_some()
+}
+
 pub(crate) fn route<'a>(
     owner: &Owner,
     event: &'a Message,

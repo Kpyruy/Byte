@@ -1,5 +1,6 @@
 //! Runtime-independent Rust contracts and the flat guest invocation ABI.
 pub mod abi;
+pub mod module_abi;
 
 pub mod v1 {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
