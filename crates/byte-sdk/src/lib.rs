@@ -1,4 +1,5 @@
 //! Guest handlers can be tested as ordinary Rust functions.
+pub mod advanced;
 pub use byte_protocol::v1::{Message, Origin, Reply};
 
 /// Construct a local event without a Telegram session or guest runtime.

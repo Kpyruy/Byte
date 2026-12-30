@@ -1,5 +1,6 @@
 //! Runtime-independent Rust contracts and the flat guest invocation ABI.
 pub mod abi;
+pub mod host_abi;
 pub mod module_abi;
 
 pub mod v1 {
