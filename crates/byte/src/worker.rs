@@ -1,7 +1,9 @@
 mod wasm;
 
-use byte_protocol::abi;
+use byte::modules::{MAX_ARTIFACT, MAX_BINDINGS, Package, valid_name};
+use byte_protocol::{abi, module_abi};
 use std::{
+    collections::BTreeMap,
     env, fs,
     io::{self, Read, Write},
     path::Path,
@@ -15,15 +17,33 @@ use tokio::{
     time::timeout,
 };
 
-pub(crate) const MAX_ARTIFACT: usize = 256 * 1024;
+const MAX_REQUEST: usize = 2 + module_abi::MAX_NAME + module_abi::BUFFER_SIZE;
+const MAX_RESPONSE: usize = 1 + module_abi::BUFFER_SIZE;
+const MODULE_MODE: u8 = 2;
+const VALIDATED: u8 = 4;
+const MODULE_RESPONSE: u8 = 5;
 type Failure = Box<dyn std::error::Error + Send + Sync>;
 const READY: u8 = 0xb7;
 const TIMEOUT: Duration = Duration::from_secs(4);
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 
 #[derive(Default)]
+struct FailureStreak(u8);
+
+impl FailureStreak {
+    fn quarantined(&self) -> bool {
+        self.0 >= 3
+    }
+
+    fn observe<T>(&mut self, result: Result<T, Failure>) -> Result<T, Failure> {
+        self.0 = if result.is_ok() { 0 } else { self.0 + 1 };
+        result
+    }
+}
+
+#[derive(Default)]
 pub(crate) struct Worker {
-    failures: u8,
+    failures: FailureStreak,
 }
 
 impl Worker {
@@ -33,23 +53,52 @@ impl Worker {
         wasm: &[u8],
         frame: &[u8],
     ) -> Result<Option<String>, Failure> {
-        if self.failures >= 3 {
+        if self.failures.quarantined() {
             return Err("Echo worker is quarantined for this host process".into());
         }
         if wasm.is_empty() || wasm.len() > MAX_ARTIFACT || abi::decode(frame).is_none() {
             return Err("Invalid echo worker request".into());
         }
-        let reply = exchange(executable, wasm, frame).and_then(|output| decode_reply(&output));
-        match reply {
-            Ok(reply) => {
-                self.failures = 0;
-                Ok(reply)
-            }
-            Err(error) => {
-                self.failures += 1;
-                Err(error)
-            }
+        self.failures
+            .observe(exchange(executable, wasm, frame).and_then(|output| decode_reply(&output)))
+    }
+}
+
+struct ModuleAttempt {
+    digest: [u8; 32],
+    failures: FailureStreak,
+}
+
+#[derive(Default)]
+pub(crate) struct ModuleWorkers(BTreeMap<String, ModuleAttempt>);
+
+impl ModuleWorkers {
+    pub(crate) async fn invoke(
+        &mut self,
+        package: &Package,
+        args: &str,
+        record: &str,
+    ) -> Result<(String, Option<String>), Failure> {
+        let frame = module_abi::encode(args, record).ok_or("module input exceeds field size")?;
+        let name = package.name();
+        if self.0.len() >= MAX_BINDINGS && !self.0.contains_key(name) {
+            return Err("module binding limit reached".into());
         }
+        let digest = package.fingerprint();
+        let initial = || ModuleAttempt {
+            digest,
+            failures: FailureStreak::default(),
+        };
+        let attempt = self.0.entry(name.into()).or_insert_with(initial);
+        if attempt.digest != digest {
+            *attempt = initial();
+        }
+        if attempt.failures.quarantined() {
+            return Err(format!("module {name} is quarantined for this host process").into());
+        }
+        attempt
+            .failures
+            .observe(invoke_module(package, &frame).await)
     }
 }
 
@@ -148,6 +197,22 @@ fn service(unit: &str, executable: &Path) -> Result<Command, Failure> {
         let path = format!("/usr/lib/{library}");
         command.args(["--ro-bind", &path, &path]);
     }
+    // This binary also links the host's package verifier. Mount only its runtime libraries.
+    let openssl_major = openssl::version::number() >> 28;
+    for library in ["libssl", "libcrypto"] {
+        let path = format!("/usr/lib/{library}.so.{openssl_major}");
+        command.args(["--ro-bind", &path, &path]);
+    }
+    for library in [
+        "libz.so.1",
+        "libzstd.so.1",
+        "libbrotlienc.so.1",
+        "libbrotlidec.so.1",
+        "libbrotlicommon.so.1",
+    ] {
+        let path = format!("/usr/lib/{library}");
+        command.args(["--ro-bind-try", &path, &path]);
+    }
     command.args([
         "--ro-bind",
         "/usr/lib/ld-linux-x86-64.so.2",
@@ -200,58 +265,110 @@ async fn check_cgroup(unit: &str) -> Result<(), Failure> {
 }
 
 fn exchange(executable: &Path, wasm: &[u8], frame: &[u8]) -> Result<Vec<u8>, Failure> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(exchange_async(executable, wasm, frame))
+}
+
+async fn exchange_async(executable: &Path, wasm: &[u8], frame: &[u8]) -> Result<Vec<u8>, Failure> {
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
     let id = SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let unit = format!("byte-worker-{}-{id}.service", std::process::id());
     let mut command = service(&unit, executable)?;
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?
-        .block_on(async {
-            let mut child = command
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let result = timeout(TIMEOUT, async {
+        let mut input = child.stdin.take().ok_or("Worker input unavailable")?;
+        let mut output = child.stdout.take().ok_or("Worker output unavailable")?;
+        if output.read_u8().await.ok() != Some(READY) {
+            return Err("Byte worker sandbox unavailable or terminated".into());
+        }
+        check_cgroup(&unit).await?;
+        input.write_u32(wasm.len() as u32).await?;
+        input.write_u16(frame.len() as u16).await?;
+        input.write_all(wasm).await?;
+        input.write_all(frame).await?;
+        drop(input);
+        let mut reply = Vec::new();
+        output
+            .take((MAX_RESPONSE + 1) as u64)
+            .read_to_end(&mut reply)
+            .await?;
+        if reply.len() > MAX_RESPONSE || !child.wait().await?.success() {
+            return Err("Worker failed or exceeded its IPC limit".into());
+        }
+        Ok(reply)
+    })
+    .await
+    .unwrap_or_else(|_| Err("Worker timed out".into()));
+    if result.is_err() {
+        let _ = timeout(
+            Duration::from_millis(500),
+            manager("/usr/bin/systemctl")
+                .args(["--user", "stop", &unit])
+                .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .spawn()?;
-            let result = timeout(TIMEOUT, async {
-                let mut input = child.stdin.take().ok_or("Worker input unavailable")?;
-                let mut output = child.stdout.take().ok_or("Worker output unavailable")?;
-                if output.read_u8().await.ok() != Some(READY) {
-                    return Err("Echo worker sandbox unavailable or terminated".into());
-                }
-                check_cgroup(&unit).await?;
-                input.write_u32(wasm.len() as u32).await?;
-                input.write_u16(frame.len() as u16).await?;
-                input.write_all(wasm).await?;
-                input.write_all(frame).await?;
-                drop(input);
-                let mut reply = Vec::new();
-                output
-                    .take((abi::BUFFER_SIZE + 2) as u64)
-                    .read_to_end(&mut reply)
-                    .await?;
-                if reply.len() > abi::BUFFER_SIZE + 1 || !child.wait().await?.success() {
-                    return Err("Echo worker failed or exceeded its IPC limit".into());
-                }
-                Ok(reply)
-            })
-            .await
-            .unwrap_or_else(|_| Err("Echo worker timed out".into()));
-            if result.is_err() {
-                let _ = timeout(
-                    Duration::from_millis(500),
-                    manager("/usr/bin/systemctl")
-                        .args(["--user", "stop", &unit])
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status(),
-                )
-                .await;
-                // The transient service has its own wall clock limit even if the host dies.
-                let _ = child.kill().await;
+                .status(),
+        )
+        .await;
+        // The transient service has its own wall clock limit even if the host dies.
+        let _ = child.kill().await;
+    }
+    result
+}
+
+async fn module_request(package: &Package, frame: &[u8]) -> Result<Vec<u8>, Failure> {
+    let name = package.name().as_bytes();
+    let mut request = vec![MODULE_MODE, name.len() as u8];
+    request.extend_from_slice(name);
+    request.extend_from_slice(frame);
+    exchange_async(&env::current_exe()?, package.wasm(), &request).await
+}
+
+pub(crate) async fn validate_module(package: &Package) -> Result<(), Failure> {
+    let output = module_request(package, &[]).await?;
+    if output == [VALIDATED] {
+        return Ok(());
+    }
+    decode_reply(&output)?;
+    Err("invalid module validation response".into())
+}
+
+async fn invoke_module(
+    package: &Package,
+    frame: &[u8],
+) -> Result<(String, Option<String>), Failure> {
+    let output = module_request(package, frame).await?;
+    match output.as_slice() {
+        [0] => Ok((String::new(), None)),
+        [MODULE_RESPONSE, frame @ ..] => {
+            let (reply, write) =
+                module_abi::decode(frame).ok_or("invalid module response frame")?;
+            if reply.chars().any(unsafe_text) || write.chars().any(unsafe_text) {
+                return Err("module response contains control characters".into());
             }
-            result
-        })
+            if !write.is_empty() && !package.rights().write() {
+                return Err("module record.write denied".into());
+            }
+            Ok((reply.into(), (!write.is_empty()).then(|| write.into())))
+        }
+        _ => {
+            decode_reply(&output)?;
+            Err("invalid module invocation response".into())
+        }
+    }
+}
+
+fn unsafe_text(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{206f}'
+        )
 }
 
 pub(crate) fn check_process() -> Result<(), Failure> {
@@ -310,37 +427,83 @@ pub(crate) fn serve() -> Result<(), Failure> {
     input.read_exact(&mut header)?;
     let size = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
     let length = usize::from(u16::from_be_bytes([header[4], header[5]]));
-    if size > MAX_ARTIFACT || length > abi::BUFFER_SIZE {
+    if size > MAX_ARTIFACT || length > MAX_REQUEST {
         return Err("Invalid echo worker IPC length".into());
     }
     let mut wasm = vec![0; size];
-    let mut frame = [0; abi::BUFFER_SIZE];
+    let mut frame = [0; MAX_REQUEST];
     input.read_exact(&mut wasm)?;
     input.read_exact(&mut frame[..length])?;
     if input.read(&mut [0])? != 0 {
         return Err("Trailing echo worker IPC bytes".into());
     }
+    let request = &frame[..length];
     if size == 0 && length == 0 {
         out.write_all(&[3])?;
+    } else if size == 0 {
+        return Err("missing worker artifact".into());
+    } else if let [MODULE_MODE, name_len, fields @ ..] = request {
+        let (name, frame) = fields
+            .split_at_checked(usize::from(*name_len))
+            .ok_or("invalid module IPC name length")?;
+        let name = std::str::from_utf8(name)?;
+        if !valid_name(name) {
+            return Err("invalid module IPC name".into());
+        }
+        let request = if frame.is_empty() {
+            None
+        } else {
+            module_abi::decode(frame).ok_or("invalid module IPC frame")?;
+            Some(frame)
+        };
+        let mut manifest = module_abi::VERSION.to_le_bytes().to_vec();
+        manifest.extend_from_slice(name.as_bytes());
+        let reply =
+            wasm::run(&wasm, &manifest, module_abi::BUFFER_SIZE, request).and_then(|reply| {
+                if let Some(frame) = &reply {
+                    module_abi::decode(frame).ok_or("invalid module reply frame")?;
+                }
+                Ok(reply)
+            });
+        write_reply(
+            &mut out,
+            reply,
+            MODULE_RESPONSE,
+            if request.is_none() { VALIDATED } else { 0 },
+        )?;
     } else {
-        if abi::decode(&frame[..length]).is_none() {
-            return Err("Invalid echo worker request frame".into());
-        }
-        match wasm::invoke(&wasm, &frame[..length]) {
-            Ok(None) => out.write_all(&[0])?,
-            Ok(Some(text)) => {
-                let size = abi::encode(&text, &mut frame).ok_or("Invalid echo worker reply")?;
-                out.write_all(&[1])?;
-                out.write_all(&frame[..size])?;
-            }
-            Err(error) => {
-                out.write_all(&[2])?;
-                out.write_all(error.to_string().as_bytes())?;
-            }
-        }
+        abi::decode(request).ok_or("Invalid echo worker request frame")?;
+        let manifest = abi::manifest::<{ abi::manifest_size("echo") }>("echo");
+        let reply =
+            wasm::run(&wasm, &manifest, abi::BUFFER_SIZE, Some(request)).and_then(|reply| {
+                if let Some(frame) = &reply {
+                    abi::decode(frame).ok_or("Invalid echo reply frame")?;
+                }
+                Ok(reply)
+            });
+        write_reply(&mut out, reply, 1, 0)?;
     }
     out.flush()?;
     Ok(())
+}
+
+fn write_reply(
+    out: &mut impl Write,
+    reply: Result<Option<Vec<u8>>, Failure>,
+    response: u8,
+    empty: u8,
+) -> io::Result<()> {
+    match reply {
+        Ok(None) => out.write_all(&[empty]),
+        Ok(Some(frame)) => {
+            out.write_all(&[response])?;
+            out.write_all(&frame)
+        }
+        Err(error) => {
+            out.write_all(&[2])?;
+            out.write_all(error.to_string().as_bytes())
+        }
+    }
 }
 
 #[cfg(all(test, byte_local_tests))]

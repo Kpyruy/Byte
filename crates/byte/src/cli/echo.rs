@@ -1,4 +1,5 @@
-use crate::worker::{MAX_ARTIFACT, Worker};
+use crate::worker::Worker;
+use byte::modules::MAX_ARTIFACT;
 use byte_protocol::abi;
 use rustix::fs::{Mode, OFlags, open};
 use std::{

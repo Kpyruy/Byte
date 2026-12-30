@@ -1,7 +1,7 @@
 use byte::{
     app::{Owner, handle},
     profile::Profile,
-    storage::{Storage, Stream},
+    storage::Storage,
 };
 use byte_telegram::{auth::ListenMode, fake};
 use std::{
@@ -15,6 +15,7 @@ use tokio::signal::unix::{SignalKind, signal};
 
 mod echo;
 mod login;
+mod modules;
 
 const USAGE: &str = "Usage: byte offline <message>
        byte offline --echo [message]
@@ -124,13 +125,9 @@ fn run_offline() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let profile = Profile::from_env()?;
     let _lock = profile.lock()?;
     let db = profile.open()?;
-    let stream = Stream {
-        account_id: fake::ACCOUNT_ID,
-        source: "stdin",
-    };
-    let position = db.cursor(stream)?;
+    let position = db.cursor(modules::STDIN)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_io()
+        .enable_all()
         .build()?;
     db.with_cursor_writer(|writer| {
         runtime.block_on(process_lines(writer, position, profile.max_line_bytes))
@@ -176,6 +173,7 @@ async fn process_lines(
         }
     })?;
     let mut out = io::stdout().lock();
+    let mut workers = crate::worker::ModuleWorkers::default();
     loop {
         let next = tokio::select! {
             biased;
@@ -186,7 +184,7 @@ async fn process_lines(
         let Some(mut line) = next else { return Ok(()) };
         strip_line_ending(&mut line);
         position = position.checked_add(1).ok_or("event sequence exhausted")?;
-        let reply = writer.apply_stdin(position, line)?;
+        let reply = modules::apply(writer, &mut workers, position, line).await?;
         if let Some(reply) = reply {
             writeln!(out, "{reply}")?;
             out.flush()?;
