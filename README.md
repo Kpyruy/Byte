@@ -6,7 +6,8 @@ below connect to Telegram.
 
 ## Run
 
-Use stable Rust with edition 2024 support and a C compiler for bundled SQLite.
+Byte uses Rust edition 2024. The workspace and echo example were verified
+with stable Rust 1.101.0. Building bundled SQLite also requires a C compiler.
 Run `cargo fetch --locked` once before building offline.
 
 ```sh
@@ -17,6 +18,61 @@ cargo run --locked --offline -p byte -- offline .ping
 Pass the entire message as one argument. In the stateless offline preview, `.ping`,
 `.help` and `.version` return a connectivity check, the command list and
 the application version. Other messages produce no output.
+
+## Local echo example
+
+With the `wasm32-unknown-unknown` standard library installed for your Rust
+toolchain, build the separate guest and invoke it from the workspace:
+
+```sh
+cargo build --manifest-path modules/examples/echo/Cargo.toml --locked --release --target wasm32-unknown-unknown
+cargo run --locked -p byte -- offline --echo '.echo Hello Byte'
+# Hello Byte
+```
+
+On Arch Linux with `rust-src` and `wasm-ld` and no prebuilt target standard
+library, build the guest standard library from source:
+
+```sh
+RUSTC_BOOTSTRAP=1 CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_LINKER=wasm-ld \
+  cargo --config /usr/lib/rustlib/src/rust/library/.cargo/config.toml \
+  -Zbuild-std=std,panic_abort build --manifest-path modules/examples/echo/Cargo.toml \
+  --locked --release --target wasm32-unknown-unknown
+```
+
+The `--echo` preview looks for the release artifact at its default Cargo
+target path in the source checkout used to build the host. Build and use
+this example only from a checkout you trust. If the artifact is missing,
+`.echo` produces no output. Built-in preview commands such as `.ping`
+still work. The preview uses synthetic input and writes any reply to stdout.
+Third-party modules require process isolation, which this example does not
+provide.
+
+The guest receives the UTF-8 argument tail after `.echo `, or an empty
+string for `.echo`. The SDK exposes it as `Context::args()`. The handler
+can stage one reply with `Context::reply()` and return a `Result`. A failed
+invocation discards the reply. `MockCtx::run` runs the same handler natively.
+Use `byte_sdk::module!("echo", echo)` to embed the generated manifest and
+export the ABI.
+
+### Echo ABI v1
+
+The ABI version is independent of the SDK package version. The custom
+section `byte.manifest` occurs once and contains little-endian `u16` version
+1 followed by the four ASCII bytes `echo`. The guest may export helpers,
+but the host uses only linear memory `memory` and these entry points:
+
+| Export | Contract |
+| --- | --- |
+| `byte_buffer() -> i32` | Offset of the guest-owned 2,052-byte buffer |
+| `byte_invoke(i32) -> i32` | Takes the request frame size and returns the reply frame size, 0 for no reply, -1 for an invalid frame or -2 for handler failure |
+
+Each frame is a little-endian `u16` ABI version, a little-endian `u16` UTF-8
+byte count and exactly that many text bytes, up to 2,048. The format is flat.
+The host validates the buffer bounds, writes the request, invokes the guest
+once and copies any valid reply before releasing the instance and its
+buffer. Imports and start functions are forbidden. Execution uses Wasmi
+with fuel, memory, stack and compilation limits.
 
 ## Local storage
 

@@ -13,9 +13,11 @@ use std::{
 };
 use tokio::signal::unix::{SignalKind, signal};
 
+mod echo;
 mod login;
 
 const USAGE: &str = "Usage: byte offline <message>
+       byte offline --echo <message>
        byte init [data-dir]
        byte doctor [data-dir]
        byte queue [reconcile]
@@ -46,6 +48,15 @@ pub fn run() -> ExitCode {
             }
             return ExitCode::SUCCESS;
         }
+        (Some("offline"), [flag, text]) if flag == "--echo" => text
+            .to_str()
+            .ok_or_else(|| "Expected a UTF-8 message".into())
+            .and_then(echo::reply)
+            .map(|reply| {
+                if let Some(text) = reply {
+                    println!("{text}");
+                }
+            }),
         (Some("init"), []) => Profile::from_env().and_then(|p| p.init()),
         (Some("doctor"), []) => Profile::from_env()
             .and_then(|p| p.open())

@@ -1,4 +1,6 @@
-//! Runtime-independent Rust contracts. No wire encoding is defined yet.
+//! Runtime-independent Rust contracts and the flat guest invocation ABI.
+pub mod abi;
+
 pub mod v1 {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum Origin {
