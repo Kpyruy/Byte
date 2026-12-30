@@ -7,7 +7,8 @@ below connect to Telegram.
 ## Run
 
 Byte uses Rust edition 2024. The workspace and echo example were verified
-with stable Rust 1.101.0. Building bundled SQLite also requires a C compiler.
+with stable Rust 1.101.0. Building bundled SQLite requires a C compiler.
+HTTPS uses native TLS and requires OpenSSL development files on Linux.
 Run `cargo fetch --locked` once before building offline.
 
 ```sh
@@ -41,12 +42,44 @@ RUSTC_BOOTSTRAP=1 CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_LINKER=wasm-ld \
 ```
 
 The `--echo` preview looks for the release artifact at its default Cargo
-target path in the source checkout used to build the host. Build and use
-this example only from a checkout you trust. If the artifact is missing,
+target path in the source checkout used to build the host. Use controlled artifacts
+from a checkout you trust. If the artifact is missing,
 `.echo` produces no output. Built-in preview commands such as `.ping`
 still work. The preview uses synthetic input and writes any reply to stdout.
-Third-party modules require process isolation, which this example does not
-provide.
+
+### Worker isolation
+
+On Linux x86-64, echo launches a fresh instance of the same executable as
+`byte worker`, under a user systemd service and Bubblewrap. Run
+`byte doctor --worker` to exercise the sandbox and verify the live cgroup
+limits. The storage forms of `doctor` still check the profile. The sandbox
+uses the user manager under `/run/user/<uid>`, cgroup v2 with memory and PID
+controllers, user namespaces, and the Arch Linux glibc loader layout.
+
+The worker uses UID and GID 65534 inside its user namespace, no capabilities,
+an isolated network namespace with at most loopback, and a read-only root.
+Byte and its runtime libraries are the only host mounts. Standard input
+and output carry one bounded request and response. Standard error goes to a
+sink. The worker checks its identity, limits, environment and extra
+descriptors before accepting input. The systemd service enforces 64 MiB of
+memory, zero swap, eight tasks, 64 descriptors, disabled core dumps and a
+three-second lifetime. The host applies a four-second IPC deadline and
+rejects output from a failed process. Failure ends that invocation. Three
+consecutive failures quarantine echo for the life of that host process.
+With no message argument, `byte offline --echo` reads UTF-8 lines from
+standard input until EOF and never opens a profile. Lines may contain up
+to 2,056 bytes, including any LF or CRLF ending. Invalid UTF-8 or an
+overlong line ends the stream. Invocation failures are reported to
+standard error and processing continues. A quarantined echo stays
+disabled in that stream, and built-ins such as `.ping` remain available.
+The stream exits unsuccessfully if any request failed. The single-message
+form still processes one request and exits.
+
+Absence of the required isolation disables echo execution. The worker
+cannot open the profile, access Telegram or reach the host network. Built-in
+offline commands still work. The Linux sandbox and Wasmi limits support
+testing with controlled artifacts. Third-party installation is outside the
+supported workflow.
 
 The guest receives the UTF-8 argument tail after `.echo `, or an empty
 string for `.echo`. The SDK exposes it as `Context::args()`. The handler
@@ -73,6 +106,39 @@ The host validates the buffer bounds, writes the request, invokes the guest
 once and copies any valid reply before releasing the instance and its
 buffer. Imports and start functions are forbidden. Execution uses Wasmi
 with fuel, memory, stack and compilation limits.
+
+### Host broker
+
+The host binds echo to its synthetic account, invocation and original chat.
+An explicit one-use grant allows the broker to stage the reply for that chat.
+ABI v1 guests have no host imports. KV and HTTPS are host broker APIs for
+controlled callers. Their permissions are default-deny and scoped to the
+host-provided module, account, chat, event and resource. Replacing a grant
+invalidates the previous generation. Each attempt spends quota, and reading
+or retrying an HTTPS result requires its original live grant. Each HTTPS
+grant can deliver a cumulative 64 KiB of result bodies. This byte budget
+is separate from the attempt quota, so the final permitted attempt can
+still deliver its result. An exhausted byte budget blocks new requests
+and retries. KV is bounded
+and in memory for the lifetime of the broker. Its keys are scoped to the
+module and account.
+
+HTTPS supports GET to an explicitly approved DNS name and port. It resolves
+each hop, rejects DNS answers containing internal or special-use addresses,
+pins the connection to one vetted address and checks the connected peer.
+It uses native certificate and hostname verification, disables proxies
+and validates up to three same-origin redirects. The broker allows at most
+four concurrent requests, sets a two-second connect timeout and an
+eight-second overall deadline, and accepts at most 64 KiB of uncompressed
+response body. It rejects encoded responses. A host-supplied Authorization
+value is used only for the exact approved initial URL. Redirects carry no
+Authorization value. Revocation cancels work still in progress and denies
+result access. An already transmitted request can have effects at its
+destination.
+
+Combining private KV reads and outbound HTTPS grants can disclose private
+data to the approved external destination. The broker warns when it issues
+those grants to the same module and account.
 
 ## Local storage
 
@@ -303,6 +369,7 @@ The offline CLI does not authenticate with Telegram or decrypt sessions.
 ```sh
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
 cargo build --workspace --locked
 cargo run --locked -p byte -- offline .ping
 ```

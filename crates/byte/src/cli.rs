@@ -17,9 +17,10 @@ mod echo;
 mod login;
 
 const USAGE: &str = "Usage: byte offline <message>
-       byte offline --echo <message>
+       byte offline --echo [message]
        byte init [data-dir]
        byte doctor [data-dir]
+       byte doctor --worker
        byte queue [reconcile]
        byte config [prefix <. | ! | /> | language <en | uk>]
        byte acl <allow | deny> <private-user-id>
@@ -38,6 +39,7 @@ pub fn run() -> ExitCode {
             println!("{USAGE}");
             return ExitCode::SUCCESS;
         }
+        (Some("offline"), [flag]) if flag == "--echo" => echo::stream(),
         (Some("offline"), [text]) => {
             let Some(text) = text.to_str() else {
                 eprintln!("Expected a UTF-8 message");
@@ -51,7 +53,7 @@ pub fn run() -> ExitCode {
         (Some("offline"), [flag, text]) if flag == "--echo" => text
             .to_str()
             .ok_or_else(|| "Expected a UTF-8 message".into())
-            .and_then(echo::reply)
+            .and_then(echo::one)
             .map(|reply| {
                 if let Some(text) = reply {
                     println!("{text}");
@@ -77,6 +79,10 @@ pub fn run() -> ExitCode {
         (Some("listen"), []) => listen(ListenMode::Continuous),
         (Some("run"), []) => run_offline(),
         (Some("init"), [dir]) => Storage::init(Path::new(dir)),
+        (Some("worker"), []) if crate::worker::check_process().is_ok() => crate::worker::serve(),
+        (Some("doctor"), [flag]) if flag == "--worker" => {
+            crate::worker::doctor().map(|()| println!("ok"))
+        }
         (Some("doctor"), [dir]) => Storage::open(Path::new(dir)).map(|_| println!("ok")),
         (Some("backup"), [dir, dest]) => {
             Storage::open(Path::new(dir)).and_then(|db| db.backup(Path::new(dest)))
@@ -140,6 +146,15 @@ fn read_line(input: &mut impl BufRead, limit: usize) -> io::Result<Option<String
     Ok((size != 0).then_some(line))
 }
 
+fn strip_line_ending(line: &mut String) {
+    if line.ends_with('\n') {
+        line.pop();
+        if line.ends_with('\r') {
+            line.pop();
+        }
+    }
+}
+
 async fn process_lines(
     writer: &Storage,
     mut position: u64,
@@ -169,12 +184,7 @@ async fn process_lines(
             line = lines.recv() => line.ok_or("input reader stopped")??,
         };
         let Some(mut line) = next else { return Ok(()) };
-        if line.ends_with('\n') {
-            line.pop();
-            if line.ends_with('\r') {
-                line.pop();
-            }
-        }
+        strip_line_ending(&mut line);
         position = position.checked_add(1).ok_or("event sequence exhausted")?;
         let reply = writer.apply_stdin(position, line)?;
         if let Some(reply) = reply {

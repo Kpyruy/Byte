@@ -12,9 +12,11 @@ rusqlite = { version = "0.40.2", default-features = false, features = ["backup",
 tempfile = { version = "3", default-features = false }
 chacha20poly1305 = "0.10.1"
 zeroize = "1"
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "process", "thread"] }
 rpassword = "7"
-tokio = { version = "1", features = ["rt", "signal", "sync", "macros"] }
+libc = "0.2"
+reqwest = { version = "0.13.5", default-features = false, features = ["native-tls-no-alpn"] }
+tokio = { version = "1", features = ["rt", "signal", "sync", "macros", "process", "io-util", "time"] }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(byte_local_tests)'] }

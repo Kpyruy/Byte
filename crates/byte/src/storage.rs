@@ -1,6 +1,7 @@
 mod commands;
 mod cursor;
 mod delivery;
+pub(crate) mod module_kv;
 mod session;
 mod writer;
 pub use cursor::Stream;
