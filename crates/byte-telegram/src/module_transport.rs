@@ -3,6 +3,7 @@ use grammers_client::{
     Client,
     media::Media,
     message::InputMessage,
+    session::types::{PeerId, PeerRef},
     tl::{self, enums, functions::messages::GetHistory, types::InputPeerSelf},
 };
 
@@ -171,7 +172,7 @@ impl SavedTransport {
         }
         let message = self
             .client
-            .get_messages_by_id(InputPeerSelf {}, &[id])
+            .get_messages_by_id(saved_lookup_peer(self.owner)?, &[id])
             .await?
             .into_iter()
             .next()
@@ -246,3 +247,16 @@ impl SavedTransport {
         Ok(())
     }
 }
+
+// The high-level GetMessages helper compares the returned peer against this ID.
+fn saved_lookup_peer(owner: i64) -> Result<PeerRef> {
+    let id = PeerId::user(owner).ok_or("invalid Saved Messages owner")?;
+    Ok(PeerRef {
+        id,
+        auth: Default::default(),
+    })
+}
+
+#[cfg(all(test, byte_local_tests))]
+#[path = "../tests/unit/module_transport.rs"]
+mod tests;
