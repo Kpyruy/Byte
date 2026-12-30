@@ -15,7 +15,7 @@ use tokio::signal::unix::{SignalKind, signal};
 
 mod echo;
 mod login;
-mod modules;
+pub(crate) mod modules;
 
 const USAGE: &str = "Usage: byte offline <message>
        byte offline --echo [message]
@@ -173,18 +173,35 @@ async fn process_lines(
         }
     })?;
     let mut out = io::stdout().lock();
-    let mut workers = crate::worker::ModuleWorkers::default();
+    let mut runtime = modules::Runtime::default();
     loop {
+        runtime.operations.collect().await;
+        let (wake, delay) = writer.workflow_wake()?;
+        let waking = wake.is_some();
+        if let Some(wake) = wake {
+            modules::wake(writer, &mut runtime, &mut out, wake).await?;
+        }
+        let wake_at = async {
+            let delay = delay
+                .into_iter()
+                .chain(runtime.operations.maintenance_in())
+                .min();
+            match delay {
+                Some(delay) => tokio::time::sleep(delay).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
         let next = tokio::select! {
             biased;
             _ = interrupt.recv() => return Ok(()),
             _ = terminate.recv() => return Ok(()),
             line = lines.recv() => line.ok_or("input reader stopped")??,
+            _ = async { if !waking { wake_at.await } } => continue,
         };
         let Some(mut line) = next else { return Ok(()) };
         strip_line_ending(&mut line);
         position = position.checked_add(1).ok_or("event sequence exhausted")?;
-        let reply = modules::apply(writer, &mut workers, position, line).await?;
+        let reply = modules::apply(writer, &mut runtime, position, line).await?;
         if let Some(reply) = reply {
             writeln!(out, "{reply}")?;
             out.flush()?;

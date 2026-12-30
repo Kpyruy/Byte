@@ -1,6 +1,6 @@
 //! Verification of signed local module packages before they reach a worker.
 use crate::{dispatch, storage::Result};
-use byte_protocol::module_abi;
+use byte_protocol::{host_abi, module_abi};
 use openssl::{
     pkey::{Id, PKey},
     sha::sha256,
@@ -26,21 +26,33 @@ impl Rights {
         self.0 & 2 != 0
     }
 
+    pub fn permits(self, bit: u8) -> bool {
+        self.0 & bit != 0
+    }
+
     pub fn diff(self, next: Self) -> String {
-        let changes = ["record.read", "record.write"]
-            .into_iter()
-            .enumerate()
-            .filter_map(|(index, right)| {
-                let bit = 1 << index;
-                let mark = match (self.0 & bit != 0, next.0 & bit != 0) {
-                    (false, true) => '+',
-                    (true, false) => '-',
-                    (true, true) => '=',
-                    (false, false) => return None,
-                };
-                Some(format!("{mark}{right}"))
-            })
-            .collect::<Vec<_>>();
+        let changes = [
+            "record.read",
+            "record.write",
+            "operations",
+            "workflow",
+            "history",
+            "tl",
+            "media.copy",
+        ]
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, right)| {
+            let bit = 1 << index;
+            let mark = match (self.0 & bit != 0, next.0 & bit != 0) {
+                (false, true) => '+',
+                (true, false) => '-',
+                (true, true) => '=',
+                (false, false) => return None,
+            };
+            Some(format!("{mark}{right}"))
+        })
+        .collect::<Vec<_>>();
         if changes.is_empty() {
             "none".into()
         } else {
@@ -52,6 +64,7 @@ impl Rights {
 pub struct Package {
     bytes: Vec<u8>,
     wasm_start: usize,
+    abi: u16,
     name: String,
     version: u32,
     schema: u16,
@@ -91,15 +104,16 @@ impl Package {
         }
         let (signed, signature) = bytes.split_at(bytes.len().checked_sub(64).ok_or(invalid)?);
         let (header, content) = signed.split_first_chunk::<18>().ok_or(invalid)?;
+        let abi = u16::from_le_bytes([header[8], header[9]]);
         let schema = u16::from_le_bytes([header[10], header[11]]);
         let version = u32::from_le_bytes([header[12], header[13], header[14], header[15]]);
         let rights = Rights(header[16]);
         let name_len = usize::from(header[17]);
         if &header[..8] != b"BYTEMOD1"
-            || [header[8], header[9]] != module_abi::VERSION.to_le_bytes()
+            || !matches!(abi, module_abi::VERSION | host_abi::VERSION)
             || version == 0
             || schema == 0
-            || rights.0 & !3 != 0
+            || rights.0 & !(if abi == host_abi::VERSION { 127 } else { 3 }) != 0
         {
             return Err("unsupported module manifest".into());
         }
@@ -118,6 +132,7 @@ impl Package {
         }
         Ok(Self {
             name: name.into(),
+            abi,
             version,
             schema,
             rights,
@@ -136,6 +151,10 @@ impl Package {
 
     pub fn fingerprint(&self) -> [u8; 32] {
         sha256(&self.bytes)
+    }
+
+    pub fn abi(&self) -> u16 {
+        self.abi
     }
 
     pub fn wasm(&self) -> &[u8] {

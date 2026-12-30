@@ -1,4 +1,4 @@
-use byte_protocol::abi;
+use byte_protocol::{abi, host_abi};
 use wasmi::{
     CompilationMode, Config, EnforcedLimits, Engine, Linker, Module, Store, StoreLimitsBuilder,
     TypedResumableCall,
@@ -12,6 +12,16 @@ pub(super) fn run(
     expected_manifest: &[u8],
     buffer_size: usize,
     request: Option<&[u8]>,
+) -> Result<Option<Vec<u8>>, Failure> {
+    run_with_host(bytes, expected_manifest, buffer_size, request, None)
+}
+
+pub(super) fn run_with_host<'a>(
+    bytes: &[u8],
+    expected_manifest: &[u8],
+    buffer_size: usize,
+    request: Option<&[u8]>,
+    host: Option<&'a mut Exchange<'a>>,
 ) -> Result<Option<Vec<u8>>, Failure> {
     let contract = if expected_manifest.starts_with(&abi::VERSION.to_le_bytes()) {
         "echo"
@@ -37,7 +47,8 @@ pub(super) fn run(
         ErrorKind::Translation(_) => "Guest translation rejected".into(),
         _ => format!("Invalid or unsupported {contract} WebAssembly"),
     })?;
-    if module.imports().next().is_some() {
+    let advanced = expected_manifest.starts_with(&host_abi::VERSION.to_le_bytes());
+    if !advanced && module.imports().next().is_some() {
         return Err("Guest imports are forbidden".into());
     }
     let mut manifest = module
@@ -56,26 +67,32 @@ pub(super) fn run(
         .tables(1)
         .table_elements(256)
         .build();
-    let mut store = Store::new(&engine, limits);
-    store.limiter(|limits| limits);
+    let _active = ActiveStore::new();
+    let mut store = Store::new(&engine, (limits, None));
+    store.limiter(|state| &mut state.0);
     store
         .set_fuel(100_000)
         .map_err(|_| "Could not set guest fuel budget")?;
-    let instance = Linker::new(&engine)
-        .instantiate_and_start(&mut store, &module)
-        .map_err(|error| match error.kind() {
-            ErrorKind::Memory(_)
-            | ErrorKind::Instantiation(InstantiationError::FailedToInstantiateMemory(_))
-            | ErrorKind::Instantiation(InstantiationError::TooManyMemories) => {
-                "Guest memory allocation failed"
-            }
-            ErrorKind::Table(_)
-            | ErrorKind::Instantiation(InstantiationError::FailedToInstantiateTable(_))
-            | ErrorKind::Instantiation(InstantiationError::TooManyTables) => {
-                "Guest table allocation failed"
-            }
-            _ => "Guest instantiation failed",
-        })?;
+    let mut linker = Linker::new(&engine);
+    if advanced {
+        linker.func_wrap("byte", "exchange", exchange)?;
+    }
+    let instance =
+        linker
+            .instantiate_and_start(&mut store, &module)
+            .map_err(|error| match error.kind() {
+                ErrorKind::Memory(_)
+                | ErrorKind::Instantiation(InstantiationError::FailedToInstantiateMemory(_))
+                | ErrorKind::Instantiation(InstantiationError::TooManyMemories) => {
+                    "Guest memory allocation failed"
+                }
+                ErrorKind::Table(_)
+                | ErrorKind::Instantiation(InstantiationError::FailedToInstantiateTable(_))
+                | ErrorKind::Instantiation(InstantiationError::TooManyTables) => {
+                    "Guest table allocation failed"
+                }
+                _ => "Guest instantiation failed",
+            })?;
     let memory = instance
         .get_memory(&store, "memory")
         .ok_or("Missing guest memory")?;
@@ -101,8 +118,11 @@ pub(super) fn run(
         .data_mut(&mut store)
         .get_mut(offset..end)
         .ok_or("Invalid guest buffer bounds")?;
-    slot[..request.len()].copy_from_slice(request);
+    slot.get_mut(..request.len())
+        .ok_or("Invalid guest request frame")?
+        .copy_from_slice(request);
 
+    store.data_mut().1 = host;
     let result = completed(call.call_resumable(&mut store, request.len() as u32))?;
     match result {
         abi::NO_REPLY => Ok(None),
@@ -128,5 +148,60 @@ fn completed(call: Result<TypedResumableCall<i32>, wasmi::Error>) -> Result<i32,
             Some(trap) => Err(format!("Guest trapped: {}", trap.trap_message()).into()),
             None => Err("Guest call failed".into()),
         },
+    }
+}
+
+type Exchange<'a> = dyn FnMut(&[u8]) -> std::io::Result<Vec<u8>> + 'a;
+type Host<'a> = (wasmi::StoreLimits, Option<&'a mut Exchange<'a>>);
+
+fn exchange(
+    mut caller: wasmi::Caller<'_, Host<'_>>,
+    offset: u32,
+    length: u32,
+) -> Result<i32, wasmi::Error> {
+    let invalid = || wasmi::Error::new("Invalid host exchange buffer");
+    let offset = offset as usize;
+    let length = length as usize;
+    let end = offset
+        .checked_add(host_abi::MAX_EXCHANGE)
+        .ok_or_else(invalid)?;
+    let memory = caller
+        .get_export("memory")
+        .and_then(wasmi::Extern::into_memory)
+        .ok_or_else(invalid)?;
+    let data = memory.data(&caller).get(offset..end).ok_or_else(invalid)?;
+    let request = data
+        .get(..length)
+        .filter(|bytes| !bytes.is_empty())
+        .ok_or_else(invalid)?
+        .to_vec();
+    let host = caller.data_mut().1.as_mut().ok_or_else(invalid)?;
+    let response = host(&request).map_err(|_| wasmi::Error::new("Host exchange failed"))?;
+    memory
+        .data_mut(&mut caller)
+        .get_mut(offset..end)
+        .and_then(|slot| slot.get_mut(..response.len()))
+        .ok_or_else(invalid)?
+        .copy_from_slice(&response);
+    Ok(response.len() as i32)
+}
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+static ACTIVE_STORES: AtomicUsize = AtomicUsize::new(0);
+
+pub(super) fn active_stores() -> usize {
+    ACTIVE_STORES.load(Ordering::Relaxed)
+}
+
+struct ActiveStore;
+impl ActiveStore {
+    fn new() -> Self {
+        ACTIVE_STORES.fetch_add(1, Ordering::Relaxed);
+        Self
+    }
+}
+impl Drop for ActiveStore {
+    fn drop(&mut self) {
+        ACTIVE_STORES.fetch_sub(1, Ordering::Relaxed);
     }
 }

@@ -1,4 +1,8 @@
-use super::{Result, Storage, Stream, cursor::advance};
+use super::{
+    Result, Storage, Stream,
+    cursor::advance,
+    workflows::{self, Draft},
+};
 use crate::modules::{MAX_BINDINGS, Package, Rights, valid_name};
 use byte_telegram::fake;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior::Immediate};
@@ -22,6 +26,7 @@ pub enum ModuleAction {
 pub struct ModuleCall {
     package: Package,
     record: Option<String>,
+    pub generation: i64,
 }
 
 impl ModuleCall {
@@ -120,6 +125,13 @@ fn checked(bytes: Vec<u8>, name: &str) -> Result<Package> {
     Ok(package)
 }
 
+fn check_contract(db: &Connection, package: &Package) -> Result<()> {
+    if package.abi() == byte_protocol::host_abi::VERSION && !workflows::available(db)? {
+        return Err("run byte init to upgrade the database for ABI v3".into());
+    }
+    Ok(())
+}
+
 fn check_update(package: &Package, state: &Installed) -> Result<Rights> {
     if state
         .schema
@@ -172,7 +184,7 @@ impl Storage {
                 return Err("module publisher is revoked".into());
             }
             tx.execute(
-                "INSERT OR IGNORE INTO module_pins VALUES(?1,?2)",
+                "INSERT OR IGNORE INTO module_pins(name,publisher) VALUES(?1,?2)",
                 (&name, key),
             )?;
             tx.commit()?;
@@ -196,6 +208,7 @@ impl Storage {
         self.call(move |db| {
             check_name(db, package.name())?;
             trusted(&package, pin(db, package.name())?)?;
+            check_contract(db, &package)?;
             check_update(&package, &installed(db, package.name())?)?;
             Ok(package)
         })
@@ -207,6 +220,7 @@ impl Storage {
             let name = package.name();
             check_name(&tx, name)?;
             trusted(&package, pin(&tx, name)?)?;
+            check_contract(&tx, &package)?;
             let old = check_update(&package, &installed(&tx, name)?)?;
             let report = format!(
                 "Staged {name} v{} | rights {} | approve {}",
@@ -237,6 +251,7 @@ impl Storage {
                         return Err("approval does not match the staged package".into());
                     }
                     trusted(&package, binding)?;
+                    check_contract(&tx, &package)?;
                     check_update(&package, &state)?;
                     tx.execute(
                         "UPDATE local_modules SET prior=active, prior_record=CASE WHEN active IS NOT NULL THEN record END,
@@ -323,7 +338,20 @@ impl Storage {
             };
             let package = checked(bytes, &name)?;
             trusted(&package, (key, false))?;
-            Ok(Some(ModuleCall { package, record }))
+            let generation = if workflows::available(db)? {
+                db.query_row(
+                    "SELECT generation FROM module_pins WHERE name=?1",
+                    [&name],
+                    |r| r.get(0),
+                )?
+            } else {
+                0
+            };
+            Ok(Some(ModuleCall {
+                package,
+                record,
+                generation,
+            }))
         })
     }
 
@@ -333,8 +361,24 @@ impl Storage {
         call: ModuleCall,
         record: Option<String>,
     ) -> Result<()> {
+        self.complete_module_step(Some(position), call, record, None, None)
+    }
+
+    pub fn complete_module_step(
+        &self,
+        position: Option<u64>,
+        call: ModuleCall,
+        record: Option<String>,
+        resume: Option<String>,
+        draft: Option<Draft>,
+    ) -> Result<()> {
         self.call(move |db| {
             let tx = db.transaction_with_behavior(Immediate)?;
+            if workflows::available(&tx)?
+                && !workflows::live(&tx, call.package.name(), call.generation)?
+            {
+                return Err("module invocation generation changed".into());
+            }
             if let Some(record) = record {
                 if !call.package.rights().write() {
                     return Err("module record.write denied".into());
@@ -343,12 +387,31 @@ impl Storage {
                     "UPDATE local_modules SET record=?2 WHERE name=?1 AND active=?3 AND record IS ?4
                      AND enabled=1 AND EXISTS(SELECT 1 FROM module_pins
                      JOIN module_publishers ON key=publisher WHERE name=?1 AND revoked=0)",
-                    (call.package.name(), record, call.package.bytes(), call.record),
+                    (call.package.name(), record, call.package.bytes(), &call.record),
                 )? != 1 {
                     return Err("module invocation state changed".into());
                 }
             }
-            advance(&tx, STDIN, position)?;
+            if let Some(id) = resume
+                && tx.execute(
+                    "DELETE FROM module_workflows WHERE id=?1 AND module=?2
+                    AND generation=?3 AND version=?4 AND step<>0",
+                    (
+                        id,
+                        call.package.name(),
+                        call.generation,
+                        call.package.version(),
+                    ),
+                )? != 1
+            {
+                return Err("workflow invocation state changed".into());
+            }
+            if let Some(draft) = draft {
+                workflows::insert(&tx, &call, draft)?;
+            }
+            if let Some(position) = position {
+                advance(&tx, STDIN, position)?;
+            }
             tx.commit()?;
             Ok(())
         })

@@ -4,6 +4,7 @@ mod delivery;
 mod installed_modules;
 pub(crate) mod module_kv;
 mod session;
+pub mod workflows;
 mod writer;
 pub use cursor::Stream;
 pub use delivery::QueueStatus;
@@ -52,6 +53,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0006_saved_inbox.sql"),
     include_str!("../migrations/0007_commands.sql"),
     include_str!("../migrations/0008_modules.sql"),
+    include_str!("../migrations/0009_workflows.sql"),
 ];
 
 fn migrate(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
@@ -100,6 +102,10 @@ fn validate(db: &Connection) -> Result<()> {
         db.prepare("SELECT key, revoked FROM module_publishers")?;
         db.prepare("SELECT name, publisher FROM module_pins")?;
         db.prepare("SELECT name, staged, active, enabled, schema, record, prior, prior_record FROM local_modules")?;
+    }
+    if version >= 9 {
+        db.prepare("SELECT generation FROM module_pins")?;
+        db.prepare("SELECT id, module, generation, version, account, chat, deadline, kind, step, send, body, response FROM module_workflows")?;
     }
     let status: String = db.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
     if status != "ok" {

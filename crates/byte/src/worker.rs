@@ -1,7 +1,8 @@
 mod wasm;
 
+use crate::cli::modules::HostInvocation;
 use byte::modules::{MAX_ARTIFACT, MAX_BINDINGS, Package, valid_name};
-use byte_protocol::{abi, module_abi};
+use byte_protocol::{abi, host_abi, module_abi};
 use std::{
     collections::BTreeMap,
     env, fs,
@@ -20,6 +21,8 @@ use tokio::{
 const MAX_REQUEST: usize = 2 + module_abi::MAX_NAME + module_abi::BUFFER_SIZE;
 const MAX_RESPONSE: usize = 1 + module_abi::BUFFER_SIZE;
 const MODULE_MODE: u8 = 2;
+const ADVANCED_MODE: u8 = 7;
+const HOST_EXCHANGE: u8 = 6;
 const VALIDATED: u8 = 4;
 const MODULE_RESPONSE: u8 = 5;
 type Failure = Box<dyn std::error::Error + Send + Sync>;
@@ -78,6 +81,7 @@ impl ModuleWorkers {
         package: &Package,
         args: &str,
         record: &str,
+        host: &mut HostInvocation<'_>,
     ) -> Result<(String, Option<String>), Failure> {
         let frame = module_abi::encode(args, record).ok_or("module input exceeds field size")?;
         let name = package.name();
@@ -98,7 +102,7 @@ impl ModuleWorkers {
         }
         attempt
             .failures
-            .observe(invoke_module(package, &frame).await)
+            .observe(invoke_module(package, &frame, host).await)
     }
 }
 
@@ -268,10 +272,15 @@ fn exchange(executable: &Path, wasm: &[u8], frame: &[u8]) -> Result<Vec<u8>, Fai
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
-        .block_on(exchange_async(executable, wasm, frame))
+        .block_on(exchange_inner(executable, wasm, frame, None))
 }
 
-async fn exchange_async(executable: &Path, wasm: &[u8], frame: &[u8]) -> Result<Vec<u8>, Failure> {
+async fn exchange_inner(
+    executable: &Path,
+    wasm: &[u8],
+    frame: &[u8],
+    mut host: Option<&mut HostInvocation<'_>>,
+) -> Result<Vec<u8>, Failure> {
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
     let id = SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let unit = format!("byte-worker-{}-{id}.service", std::process::id());
@@ -292,8 +301,35 @@ async fn exchange_async(executable: &Path, wasm: &[u8], frame: &[u8]) -> Result<
         input.write_u16(frame.len() as u16).await?;
         input.write_all(wasm).await?;
         input.write_all(frame).await?;
-        drop(input);
         let mut reply = Vec::new();
+        if let Some(host) = host.as_mut() {
+            let mut calls = 0;
+            loop {
+                let tag = output.read_u8().await?;
+                if tag != HOST_EXCHANGE {
+                    reply.push(tag);
+                    break;
+                }
+                calls += 1;
+                if calls > 32 {
+                    return Err("Guest exceeded host call limit".into());
+                }
+                let length = usize::from(output.read_u16().await?);
+                if !(1..=host_abi::MAX_EXCHANGE).contains(&length) {
+                    return Err("Invalid host exchange length".into());
+                }
+                let mut bytes = vec![0; length];
+                output.read_exact(&mut bytes).await?;
+                let response = host.exchange(&bytes).await;
+                if !(1..=host_abi::MAX_EXCHANGE).contains(&response.len()) {
+                    return Err("Invalid host response length".into());
+                }
+                input.write_u16(response.len() as u16).await?;
+                input.write_all(&response).await?;
+                input.flush().await?;
+            }
+        }
+        drop(input);
         output
             .take((MAX_RESPONSE + 1) as u64)
             .read_to_end(&mut reply)
@@ -321,16 +357,28 @@ async fn exchange_async(executable: &Path, wasm: &[u8], frame: &[u8]) -> Result<
     result
 }
 
-async fn module_request(package: &Package, frame: &[u8]) -> Result<Vec<u8>, Failure> {
+async fn module_request(
+    package: &Package,
+    frame: &[u8],
+    host: Option<&mut HostInvocation<'_>>,
+) -> Result<Vec<u8>, Failure> {
     let name = package.name().as_bytes();
-    let mut request = vec![MODULE_MODE, name.len() as u8];
+    let advanced = package.abi() == host_abi::VERSION;
+    let mode = if advanced { ADVANCED_MODE } else { MODULE_MODE };
+    let mut request = vec![mode, name.len() as u8];
     request.extend_from_slice(name);
     request.extend_from_slice(frame);
-    exchange_async(&env::current_exe()?, package.wasm(), &request).await
+    exchange_inner(
+        &env::current_exe()?,
+        package.wasm(),
+        &request,
+        host.filter(|_| advanced),
+    )
+    .await
 }
 
 pub(crate) async fn validate_module(package: &Package) -> Result<(), Failure> {
-    let output = module_request(package, &[]).await?;
+    let output = module_request(package, &[], None).await?;
     if output == [VALIDATED] {
         return Ok(());
     }
@@ -341,8 +389,9 @@ pub(crate) async fn validate_module(package: &Package) -> Result<(), Failure> {
 async fn invoke_module(
     package: &Package,
     frame: &[u8],
+    host: &mut HostInvocation<'_>,
 ) -> Result<(String, Option<String>), Failure> {
-    let output = module_request(package, frame).await?;
+    let output = module_request(package, frame, Some(host)).await?;
     match output.as_slice() {
         [0] => Ok((String::new(), None)),
         [MODULE_RESPONSE, frame @ ..] => {
@@ -363,7 +412,7 @@ async fn invoke_module(
     }
 }
 
-fn unsafe_text(c: char) -> bool {
+pub(crate) fn unsafe_text(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
@@ -434,7 +483,7 @@ pub(crate) fn serve() -> Result<(), Failure> {
     let mut frame = [0; MAX_REQUEST];
     input.read_exact(&mut wasm)?;
     input.read_exact(&mut frame[..length])?;
-    if input.read(&mut [0])? != 0 {
+    if frame.first() != Some(&ADVANCED_MODE) && input.read(&mut [0])? != 0 {
         return Err("Trailing echo worker IPC bytes".into());
     }
     let request = &frame[..length];
@@ -442,7 +491,7 @@ pub(crate) fn serve() -> Result<(), Failure> {
         out.write_all(&[3])?;
     } else if size == 0 {
         return Err("missing worker artifact".into());
-    } else if let [MODULE_MODE, name_len, fields @ ..] = request {
+    } else if let [mode @ (MODULE_MODE | ADVANCED_MODE), name_len, fields @ ..] = request {
         let (name, frame) = fields
             .split_at_checked(usize::from(*name_len))
             .ok_or("invalid module IPC name length")?;
@@ -456,15 +505,52 @@ pub(crate) fn serve() -> Result<(), Failure> {
             module_abi::decode(frame).ok_or("invalid module IPC frame")?;
             Some(frame)
         };
-        let mut manifest = module_abi::VERSION.to_le_bytes().to_vec();
+        let advanced = *mode == ADVANCED_MODE;
+        let version = if advanced {
+            host_abi::VERSION
+        } else {
+            module_abi::VERSION
+        };
+        let mut manifest = version.to_le_bytes().to_vec();
         manifest.extend_from_slice(name.as_bytes());
-        let reply =
-            wasm::run(&wasm, &manifest, module_abi::BUFFER_SIZE, request).and_then(|reply| {
-                if let Some(frame) = &reply {
-                    module_abi::decode(frame).ok_or("invalid module reply frame")?;
+        let reply = if advanced {
+            let mut exchange = |bytes: &[u8]| -> io::Result<Vec<u8>> {
+                out.write_all(&[HOST_EXCHANGE])?;
+                out.write_all(&(bytes.len() as u16).to_be_bytes())?;
+                out.write_all(bytes)?;
+                out.flush()?;
+                let mut length = [0; 2];
+                input.read_exact(&mut length)?;
+                let length = usize::from(u16::from_be_bytes(length));
+                if !(1..=host_abi::MAX_EXCHANGE).contains(&length) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid response length",
+                    ));
                 }
-                Ok(reply)
-            });
+                let mut response = vec![0; length];
+                input.read_exact(&mut response)?;
+                Ok(response)
+            };
+            wasm::run_with_host(
+                &wasm,
+                &manifest,
+                module_abi::BUFFER_SIZE,
+                request,
+                Some(&mut exchange),
+            )
+        } else {
+            wasm::run(&wasm, &manifest, module_abi::BUFFER_SIZE, request)
+        };
+        if wasm::active_stores() != 0 {
+            return Err("Guest Store survived invocation".into());
+        }
+        let reply = reply.and_then(|reply| {
+            if let Some(frame) = &reply {
+                module_abi::decode(frame).ok_or("invalid module reply frame")?;
+            }
+            Ok(reply)
+        });
         write_reply(
             &mut out,
             reply,
