@@ -1,0 +1,657 @@
+use super::limits::{read, transient, wait};
+use super::saved_events::{Delivery, Outcome, PAGE, RECOVERY_GAP, SavedEvent, SavedRevision};
+use super::{Result, connected, decode, error, get_owner, timed, verify_owner};
+use crate::{IncomingText, Origin, OutgoingText};
+use grammers_client::{
+    Client, InvocationError,
+    sender::UpdatesConfiguration,
+    tl::{
+        Identifiable,
+        enums::messages::Messages,
+        enums::{Message, Peer, Update},
+        functions::{
+            messages::{GetHistory, SendMessage},
+            updates::{GetChannelDifference, GetDifference, GetState},
+            users::GetUsers,
+        },
+        types::{InputPeerSelf, InputReplyToMessage},
+    },
+};
+use std::{pin::Pin, time::Duration};
+use tokio::{
+    signal::unix::{SignalKind, signal},
+    time::{Instant, sleep, sleep_until, timeout},
+};
+
+fn is_owner(peer: &Peer, owner: i64) -> bool {
+    matches!(peer, Peer::User(user) if user.user_id == owner)
+}
+
+fn direct(owner: i64, message: &Message) -> Option<&grammers_client::tl::types::Message> {
+    let Message::Message(msg) = message else {
+        return None;
+    };
+    // A self-chat message can omit from_id and need not carry the outgoing flag.
+    if msg.id <= 0
+        || !is_owner(&msg.peer_id, owner)
+        || msg.from_id.as_ref().is_some_and(|p| !is_owner(p, owner))
+        || msg
+            .saved_peer_id
+            .as_ref()
+            .is_some_and(|p| !is_owner(p, owner))
+        || msg.fwd_from.is_some()
+        || msg.via_bot_id.is_some()
+        || msg.via_business_bot_id.is_some()
+        || msg.guestchat_via_from.is_some()
+        || msg.from_scheduled
+        || msg.media.is_some()
+        || msg.edit_date.is_some()
+    {
+        return None;
+    }
+    Some(msg)
+}
+
+fn is_command(text: &str) -> bool {
+    matches!(text, ".ping" | ".help" | ".version")
+}
+
+fn command(owner: i64, after: i32, message: &Message) -> Option<IncomingText> {
+    let msg = direct(owner, message)?;
+    if msg.id <= after || !is_command(&msg.message) {
+        return None;
+    }
+    Some(IncomingText {
+        account_id: owner,
+        author_id: owner,
+        chat_id: owner,
+        event_id: msg.id as u64,
+        origin: Origin::User,
+        text: msg.message.clone(),
+    })
+}
+
+fn history_request(after: Option<i32>) -> Result<GetHistory> {
+    // A negative offset selects the oldest page above the exclusive checkpoint.
+    let (offset_id, add_offset, limit) = match after {
+        None => (0, 0, 1),
+        Some(id) => (
+            id.checked_add(1).ok_or("Saved Messages ID exhausted")?,
+            -PAGE,
+            PAGE,
+        ),
+    };
+    Ok(GetHistory {
+        peer: InputPeerSelf {}.into(),
+        min_id: after.unwrap_or(0),
+        limit,
+        offset_id,
+        offset_date: 0,
+        add_offset,
+        max_id: 0,
+        hash: 0,
+    })
+}
+
+fn saved_revision(owner: i64, message: &Message) -> Result<SavedRevision> {
+    match message {
+        Message::Message(msg) if is_owner(&msg.peer_id, owner) => match msg.edit_date {
+            None => Ok(SavedRevision::New),
+            Some(date) if date > 0 => Ok(SavedRevision::Edit(date)),
+            Some(_) => Err(RECOVERY_GAP),
+        },
+        Message::Service(msg) if is_owner(&msg.peer_id, owner) => Ok(SavedRevision::New),
+        _ => Err(RECOVERY_GAP),
+    }
+}
+
+fn witness_request(after: i32, end: i32) -> GetHistory {
+    GetHistory {
+        peer: InputPeerSelf {}.into(),
+        min_id: after,
+        max_id: end + 1,
+        limit: PAGE + 1,
+        offset_id: end + 1,
+        offset_date: 0,
+        add_offset: 0,
+        hash: 0,
+    }
+}
+
+fn page_keys(owner: i64, after: i32, mut page: Vec<Message>) -> Result<Vec<Message>> {
+    if page.len() > PAGE as usize {
+        return Err(RECOVERY_GAP);
+    }
+    page.sort_unstable_by_key(Message::id);
+    let mut previous = after;
+    for message in &page {
+        let id = message.id();
+        if id <= previous || id == i32::MAX {
+            return Err(RECOVERY_GAP);
+        }
+        saved_revision(owner, message)?;
+        previous = id;
+    }
+    Ok(page)
+}
+
+async fn checked_page(
+    owner: i64,
+    after: i32,
+    expected: i32,
+    mut fetch: impl AsyncFnMut(GetHistory) -> Result<Vec<Message>>,
+) -> Result<Vec<Message>> {
+    let page = page_keys(owner, after, fetch(history_request(Some(after))?).await?)?;
+    let Some(end) = page.last().map(Message::id) else {
+        return if expected > after {
+            Err(RECOVERY_GAP)
+        } else {
+            Ok(page)
+        };
+    };
+    let other = page_keys(owner, after, fetch(witness_request(after, end)).await?)?;
+    if page.len() != other.len() {
+        return Err(RECOVERY_GAP);
+    }
+    for (first, second) in page.iter().zip(other) {
+        if first.id() != second.id()
+            || saved_revision(owner, first)? != saved_revision(owner, &second)?
+            || command(owner, after, first).map(|event| event.text)
+                != command(owner, after, &second).map(|event| event.text)
+        {
+            return Err(RECOVERY_GAP);
+        }
+    }
+    Ok(page)
+}
+
+fn latest_id(owner: i64, page: Vec<Message>) -> Result<i32> {
+    if page.len() > 1 {
+        return Err(RECOVERY_GAP);
+    }
+    Ok(page_keys(owner, 0, page)?.first().map_or(0, Message::id))
+}
+
+fn classify(
+    owner: i64,
+    after: i32,
+    message: &Message,
+    route: &impl Fn(i64, IncomingText) -> Option<OutgoingText>,
+) -> Result<SavedEvent> {
+    let kind = command(owner, after, message)
+        .map(|event| {
+            let kind = match event.text.as_str() {
+                ".ping" => ".ping",
+                ".help" => ".help",
+                _ => ".version",
+            };
+            route(owner, event)
+                .filter(|reply| reply.chat_id == owner && !is_command(&reply.text))
+                .map(|_| kind)
+                .ok_or("command rejected")
+        })
+        .transpose()?;
+    Ok(SavedEvent {
+        id: message.id(),
+        revision: saved_revision(owner, message)?,
+        command: kind,
+    })
+}
+
+async fn saved_messages(client: &Client, after: Option<i32>) -> Result<Vec<Message>> {
+    history(client, history_request(after)?).await
+}
+
+async fn history(client: &Client, request: GetHistory) -> Result<Vec<Message>> {
+    match read(GetHistory::CONSTRUCTOR_ID, async || {
+        client.invoke(&request).await
+    })
+    .await?
+    {
+        Messages::Messages(page) => Ok(page.messages),
+        Messages::Slice(page) => Ok(page.messages),
+        _ => Err(RECOVERY_GAP),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ListenMode {
+    Once,
+    Continuous,
+}
+
+async fn stopping(stop: Pin<&mut impl Future<Output = Result<()>>>) -> Option<Result<()>> {
+    tokio::select! {
+        biased;
+        result = stop => Some(result),
+        _ = std::future::ready(()) => None,
+    }
+}
+
+async fn drain_pending(
+    mut stop: Pin<&mut impl Future<Output = Result<()>>>,
+    ids: Vec<i32>,
+    mut send: impl AsyncFnMut(i32) -> Result<bool>,
+) -> Result<bool> {
+    for id in ids {
+        if let Some(result) = stopping(stop.as_mut()).await {
+            return result.map(|()| false);
+        }
+        send(id).await?;
+    }
+    Ok(true)
+}
+
+async fn receive_once(
+    owner: i64,
+    mut after: i32,
+    mut wake: impl AsyncFnMut(i32) -> Result<Option<IncomingText>>,
+    mut recent: impl AsyncFnMut(i32) -> Result<Vec<Message>>,
+    respond: impl AsyncFnOnce(IncomingText) -> Result<()>,
+    stop: impl Future<Output = Result<()>>,
+) -> Result<()> {
+    let mut stop = std::pin::pin!(stop);
+    let mut more = false;
+    loop {
+        let signal = if more {
+            None
+        } else {
+            tokio::select! {
+                biased;
+                result = &mut stop => return result,
+                signal = timeout(Duration::from_secs(8), wake(after)) => signal.ok().transpose()?.flatten(),
+            }
+            .filter(|input| input.text == ".ping")
+        };
+        let input = match signal {
+            Some(input) => Some(input),
+            None => {
+                let mut page = tokio::select! {
+                    biased;
+                    result = &mut stop => return result,
+                    page = recent(after) => page?,
+                };
+                more = page.len() == PAGE as usize;
+                if page.len() > PAGE as usize || (more && page.iter().all(|m| m.id() <= after)) {
+                    return Err(RECOVERY_GAP);
+                }
+                page.sort_unstable_by_key(Message::id);
+                let found = page.iter().find_map(|message| {
+                    let event = command(owner, after, message)?;
+                    (event.text == ".ping").then_some(event)
+                });
+                if let Some(message) = page.last() {
+                    after = after.max(message.id());
+                }
+                found
+            }
+        };
+        if let Some(input) = input {
+            if let Some(result) = stopping(stop.as_mut()).await {
+                return result;
+            }
+            return respond(input).await;
+        }
+    }
+}
+
+async fn send(client: &Client, queue: &impl Delivery, owner: i64, id: i32) -> Result<bool> {
+    send_reply(queue, owner, id, async |request: SendMessage| {
+        client.invoke(&request).await.map(|_| ())
+    })
+    .await
+}
+
+async fn send_reply(
+    queue: &impl Delivery,
+    owner: i64,
+    id: i32,
+    invoke: impl AsyncFnOnce(SendMessage) -> grammers_client::Result<()>,
+) -> Result<bool> {
+    let Some((random_id, message)) = queue.claim(owner, id)? else {
+        return Ok(false);
+    };
+    let request = SendMessage {
+        peer: InputPeerSelf {}.into(),
+        message,
+        random_id,
+        no_webpage: true,
+        silent: false,
+        background: false,
+        clear_draft: false,
+        reply_to: Some(
+            InputReplyToMessage {
+                reply_to_msg_id: id,
+                top_msg_id: None,
+                reply_to_peer_id: None,
+                quote_text: None,
+                quote_entities: None,
+                quote_offset: None,
+                monoforum_peer_id: None,
+                todo_item_id: None,
+                poll_option: None,
+                quote_rich: None,
+            }
+            .into(),
+        ),
+        reply_markup: None,
+        entities: None,
+        schedule_date: None,
+        schedule_repeat_period: None,
+        send_as: None,
+        noforwards: false,
+        update_stickersets_order: false,
+        invert_media: false,
+        quick_reply_shortcut: None,
+        effect: None,
+        allow_paid_floodskip: false,
+        allow_paid_stars: None,
+        suggested_post: None,
+        rich_message: None,
+    };
+    match timed(invoke(request)).await {
+        Ok(Ok(())) => queue.finish(owner, id, Outcome::Sent).map(|()| true),
+        Ok(Err(InvocationError::Rpc(e))) => {
+            if let Some(seconds) = wait(&e, SendMessage::CONSTRUCTOR_ID) {
+                queue.finish(owner, id, Outcome::Wait(seconds))?;
+                eprintln!("Telegram · Saved Messages send paused for {seconds}s.");
+                return Err(
+                    "Telegram send limit reached. Pending reply saved for the next listen run",
+                );
+            }
+            if e.code >= 500 || e.name == "RANDOM_ID_DUPLICATE" {
+                return Err("OutcomeUnknown: send outcome unknown; run byte queue reconcile");
+            }
+            queue.finish(owner, id, Outcome::Rejected)?;
+            Err(error(InvocationError::Rpc(e)))
+        }
+        _ => Err("OutcomeUnknown: send outcome unknown; run byte queue reconcile"),
+    }
+}
+
+fn linked_reply(owner: i64, message: &Message) -> Option<(i32, &str)> {
+    let msg = direct(owner, message)?;
+    let Some(grammers_client::tl::enums::MessageReplyHeader::Header(header)) = &msg.reply_to else {
+        return None;
+    };
+    let id = header.reply_to_msg_id?;
+    if id <= 0 || id >= msg.id || header.reply_to_scheduled || header.reply_to_peer_id.is_some() {
+        return None;
+    }
+    Some((id, &msg.message))
+}
+
+async fn latest_for_recovery(client: &Client, queue: &impl Delivery, owner: i64) -> Result<i32> {
+    let latest = saved_messages(client, None)
+        .await
+        .and_then(|page| latest_id(owner, page));
+    if latest == Err(RECOVERY_GAP) {
+        queue.require(owner, 0, true)?;
+    }
+    latest
+}
+
+async fn recover_page(
+    queue: &impl Delivery,
+    owner: i64,
+    after: i32,
+    repair: bool,
+    latest: i32,
+    route: &impl Fn(i64, IncomingText) -> Option<OutgoingText>,
+    fetch: impl AsyncFnMut(GetHistory) -> Result<Vec<Message>>,
+) -> Result<i32> {
+    let state = queue.recovery(owner)?;
+    let expected = state.required_id.max(state.target_id).max(latest);
+    let page = checked_page(owner, after, expected, fetch).await;
+    let page = match page {
+        Err(RECOVERY_GAP) => {
+            queue.require(owner, 0, true)?;
+            return Err(RECOVERY_GAP);
+        }
+        other => other?,
+    };
+    let next = page.last().map_or(after, Message::id);
+    let events = page
+        .iter()
+        .map(|message| classify(owner, after, message, route))
+        .collect::<Result<Vec<_>>>()?;
+    if let Err(err) = queue.ingest(owner, after, &events, repair, latest) {
+        if err == RECOVERY_GAP {
+            queue.require(owner, 0, true)?;
+        }
+        return Err(err);
+    }
+    Ok(next)
+}
+
+pub fn reconcile(
+    bytes: &[u8],
+    queue: &impl Delivery,
+    route: impl Fn(i64, IncomingText) -> Option<OutgoingText>,
+) -> Result<usize> {
+    let (api_id, owner, session) = decode(bytes)?;
+    connected(api_id, session, async move |client, _, _, _| {
+        let me = read(GetUsers::CONSTRUCTOR_ID, async || get_owner(client).await).await?;
+        verify_owner(me, owner)?;
+        let request = GetHistory {
+            limit: 100,
+            ..history_request(None)?
+        };
+        let messages = history(client, request).await?;
+        let mut matched = 0;
+        for message in &messages {
+            if let Some((id, text)) = linked_reply(owner, message)
+                && queue.confirm(owner, id, text)?
+            {
+                matched += 1;
+            }
+        }
+        if queue.recovery(owner)?.blocked {
+            let latest = latest_for_recovery(client, queue, owner).await?;
+            let mut after = queue.start(owner, latest)?;
+            if latest > after {
+                queue.observe(owner, latest)?;
+            }
+            while queue.recovery(owner)?.blocked {
+                after = recover_page(queue, owner, after, true, latest, &route, async |request| {
+                    history(client, request).await
+                })
+                .await?;
+            }
+        }
+        Ok(matched)
+    })
+}
+
+fn updates_retry(err: &InvocationError) -> Option<Duration> {
+    if transient(err) {
+        return Some(Duration::from_secs(1));
+    }
+    if let InvocationError::Rpc(rpc) = err {
+        for method in [
+            GetState::CONSTRUCTOR_ID,
+            GetDifference::CONSTRUCTOR_ID,
+            GetChannelDifference::CONSTRUCTOR_ID,
+        ] {
+            if let Some(seconds) = wait(rpc, method) {
+                return Some(Duration::from_secs(seconds.into()));
+            }
+        }
+    }
+    None
+}
+
+fn one_shot_sent(sent: bool) -> Result<()> {
+    sent.then_some(())
+        .ok_or("no pong sent. That command was already processed")
+}
+
+pub fn listen(
+    bytes: &[u8],
+    queue: &impl Delivery,
+    mode: ListenMode,
+    ready: impl FnOnce(),
+    route: impl Fn(i64, IncomingText) -> Option<OutgoingText>,
+) -> Result<()> {
+    let (api_id, owner, session) = decode(bytes)?;
+    if queue.recovery(owner)?.blocked {
+        return Err(RECOVERY_GAP);
+    }
+    connected(api_id, session, async move |client, _, _, updates| {
+        let mut interrupt =
+            signal(SignalKind::interrupt()).map_err(|_| "cannot listen for Ctrl+C")?;
+        let mut term = signal(SignalKind::terminate()).map_err(|_| "cannot listen for SIGTERM")?;
+        let mut stop = std::pin::pin!(async {
+            tokio::select! {
+                _ = interrupt.recv() => {},
+                _ = term.recv() => {},
+            }
+            match mode {
+                ListenMode::Once => Err("one-shot check cancelled"),
+                ListenMode::Continuous => Ok(()),
+            }
+        });
+        let (mut stream, start) = tokio::select! {
+            biased;
+            result = &mut stop => return result,
+            result = async {
+                let me = read(GetUsers::CONSTRUCTOR_ID, async || get_owner(client).await).await?;
+                verify_owner(me, owner)?;
+                let stream = client
+                    .stream_updates(updates, UpdatesConfiguration { catch_up: false })
+                    .await
+                    .map_err(|_| "cannot start updates")?;
+                let start = latest_for_recovery(client, queue, owner).await?;
+                Ok::<_, &str>((stream, start))
+            } => result?,
+        };
+        let mut next_update = Instant::now();
+        if mode == ListenMode::Once {
+            ready();
+            return receive_once(
+                owner,
+                start,
+                async |after| {
+                    sleep_until(next_update).await;
+                    loop {
+                        match stream.next_raw().await {
+                            Ok((Update::NewMessage(update), _, _)) => {
+                                if let Some(input) = command(owner, after, &update.message) {
+                                    return Ok(Some(input));
+                                }
+                            }
+                            Ok(_) => continue,
+                            Err(err) => {
+                                let delay = updates_retry(&err).ok_or_else(|| error(err))?;
+                                next_update = Instant::now() + delay;
+                                return Ok(None);
+                            }
+                        }
+                    }
+                },
+                async |after| saved_messages(client, Some(after)).await,
+                async |event| {
+                    let id = i32::try_from(event.event_id).map_err(|_| "invalid event ID")?;
+                    route(owner, event)
+                        .filter(|reply| reply.chat_id == owner && reply.text == "pong")
+                        .ok_or("command rejected")?;
+                    queue.once(owner, SavedEvent {
+                        id,
+                        revision: SavedRevision::New,
+                        command: Some(".ping"),
+                    })?;
+                    one_shot_sent(send(client, queue, owner, id).await?)
+                },
+                async {
+                    tokio::select! {
+                        biased;
+                        result = &mut stop => result,
+                        _ = sleep(Duration::from_secs(120)) => Err("no .ping received within two minutes"),
+                    }
+                },
+            ).await;
+        }
+        let mut after = queue.start(owner, start)?;
+        let mut latest = start;
+        if latest > after {
+            queue.observe(owner, latest)?;
+        }
+        ready();
+        loop {
+            let next = tokio::select! {
+                biased;
+                result = &mut stop => return result,
+                next = recover_page(queue, owner, after, false, latest, &route, async |request| history(client, request).await) => next?,
+            };
+            let advanced = next > after;
+            after = next;
+            loop {
+                queue.process(owner)?;
+                let ids = queue.pending(owner)?;
+                if ids.is_empty() {
+                    break;
+                }
+                if !drain_pending(stop.as_mut(), ids, async |id| {
+                    send(client, queue, owner, id).await
+                })
+                .await?
+                {
+                    return Ok(());
+                }
+            }
+            if advanced {
+                continue;
+            }
+            let wake = async {
+                sleep_until(next_update).await;
+                loop {
+                    match stream.next_raw().await {
+                        Ok((Update::NewMessage(update), _, _)) => {
+                            if let Some(event) = command(owner, after, &update.message) {
+                                let id = i32::try_from(event.event_id)
+                                    .map_err(|_| "invalid event ID")?;
+                                queue.require(owner, id, false)?;
+                                return Ok::<(), &str>(());
+                            }
+                        }
+                        Ok((Update::EditMessage(update), _, _))
+                            if matches!(
+                                saved_revision(owner, &update.message),
+                                Ok(SavedRevision::Edit(_))
+                            ) =>
+                        {
+                            queue.edit(owner, update.message.id(), update.pts)?;
+                            return Ok(());
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            let delay = updates_retry(&err).ok_or_else(|| error(err))?;
+                            next_update = Instant::now() + delay;
+                            return Ok(());
+                        }
+                    }
+                }
+            };
+            tokio::select! {
+                biased;
+                result = &mut stop => return result,
+                result = timeout(Duration::from_secs(30), wake) => {
+                    if let Ok(result) = result {
+                        result?;
+                    }
+                }
+            }
+            latest = tokio::select! {
+                biased;
+                result = &mut stop => return result,
+                latest = latest_for_recovery(client, queue, owner) => latest?,
+            };
+            if latest > after {
+                queue.observe(owner, latest)?;
+            }
+        }
+    })
+}
+
+#[cfg(all(test, byte_local_tests))]
+include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/unit/saved.rs"));

@@ -1,0 +1,12 @@
+[workspace]
+members = ["crates/byte", "crates/byte-telegram", "crates/byte-protocol", "crates/byte-sdk"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+byte-telegram = { path = "crates/byte-telegram" }
+byte-protocol = { path = "crates/byte-protocol" }

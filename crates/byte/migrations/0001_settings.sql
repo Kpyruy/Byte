@@ -1,0 +1,2 @@
+CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
+PRAGMA application_id = 0x42595445;

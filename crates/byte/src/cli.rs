@@ -1,0 +1,270 @@
+use byte::{
+    app::{Owner, handle},
+    profile::Profile,
+    storage::{Storage, Stream},
+};
+use byte_telegram::{IncomingText, OutgoingText, auth::ListenMode, fake};
+use std::{
+    env,
+    ffi::OsString,
+    io::{self, BufRead, Read, Write},
+    path::Path,
+    process::ExitCode,
+};
+use tokio::signal::unix::{SignalKind, signal};
+
+mod login;
+
+const USAGE: &str = "Usage: byte offline <message>
+       byte init [data-dir]
+       byte doctor [data-dir]
+       byte queue [reconcile]
+       byte run
+       byte ping-once | listen
+       byte login [--preview] | status | logout
+       byte backup <data-dir> <backup-dir>
+       byte restore <backup-dir> <data-dir>";
+
+pub fn run() -> ExitCode {
+    let mut args = env::args_os().skip(1);
+    let command = args.next();
+    let args: Vec<OsString> = args.collect();
+    let result = match (command.as_deref().and_then(|s| s.to_str()), args.as_slice()) {
+        (Some("-h" | "--help"), []) => {
+            println!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        (Some("offline"), [text]) => {
+            let Some(text) = text.to_str() else {
+                eprintln!("Expected a UTF-8 message");
+                return ExitCode::from(2);
+            };
+            if let Some(text) = offline_reply(text.into(), 1) {
+                println!("{text}");
+            }
+            return ExitCode::SUCCESS;
+        }
+        (Some("init"), []) => Profile::from_env().and_then(|p| p.init()),
+        (Some("doctor"), []) => Profile::from_env()
+            .and_then(|p| p.open())
+            .map(|_| println!("ok")),
+        (Some("login"), [flag]) if flag == "--preview" => {
+            login::preview();
+            return ExitCode::SUCCESS;
+        }
+        (Some(cmd @ ("login" | "status" | "logout")), []) => login::telegram(cmd),
+        (Some("queue"), []) => queue_status(),
+        (Some("queue"), [action]) if action == "reconcile" => reconcile(),
+        (Some("ping-once"), []) => listen(ListenMode::Once),
+        (Some("listen"), []) => listen(ListenMode::Continuous),
+        (Some("run"), []) => run_offline(),
+        (Some("init"), [dir]) => Storage::init(Path::new(dir)),
+        (Some("doctor"), [dir]) => Storage::open(Path::new(dir)).map(|_| println!("ok")),
+        (Some("backup"), [dir, dest]) => {
+            Storage::open(Path::new(dir)).and_then(|db| db.backup(Path::new(dest)))
+        }
+        (Some("restore"), [src, dir]) => Storage::restore(Path::new(src), Path::new(dir)),
+        _ => {
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    if let Err(err) = result {
+        if let Some(sql) = err.downcast_ref::<rusqlite::Error>() {
+            match sql.sqlite_error_code() {
+                Some(rusqlite::ErrorCode::DiskFull) => {
+                    eprintln!("Byte error: database or disk full")
+                }
+                Some(code) => eprintln!("Byte error: SQLite operation failed ({code:?})"),
+                None => eprintln!("Byte error: invalid database operation"),
+            }
+        } else {
+            eprintln!("Byte error: {err}");
+        }
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+fn offline_reply(text: String, event_id: u64) -> Option<String> {
+    let owner = Owner {
+        account_id: fake::ACCOUNT_ID,
+        author_id: fake::OWNER_ID,
+    };
+    let mut event = fake::incoming(text);
+    event.event_id = event_id;
+    handle(&owner, event).map(|r| r.text)
+}
+
+fn run_offline() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let profile = Profile::from_env()?;
+    let _lock = profile.lock()?;
+    let db = profile.open()?;
+    let stream = Stream {
+        account_id: fake::ACCOUNT_ID,
+        source: "stdin",
+    };
+    let position = db.cursor(stream)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()?;
+    db.with_cursor_writer(|writer| {
+        runtime.block_on(process_lines(
+            writer,
+            stream,
+            position,
+            profile.max_line_bytes,
+        ))
+    })
+}
+
+fn read_line(input: &mut impl BufRead, limit: usize) -> io::Result<Option<String>> {
+    let mut line = String::new();
+    let size = input.take(limit as u64 + 1).read_line(&mut line)?;
+    if size > limit {
+        return Err(io::Error::other("input line too long"));
+    }
+    Ok((size != 0).then_some(line))
+}
+
+async fn process_lines(
+    writer: &Storage,
+    stream: Stream,
+    mut position: u64,
+    limit: usize,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    let (tx, mut lines) = tokio::sync::mpsc::channel(1);
+    // A partial stdin line can block indefinitely. Only the CLI input thread
+    // may outlive shutdown, with no profile lock or database handle.
+    std::thread::Builder::new().spawn(move || {
+        let mut input = io::stdin().lock();
+        loop {
+            let line = read_line(&mut input, limit);
+            let done = !matches!(line, Ok(Some(_)));
+            if tx.blocking_send(line).is_err() || done {
+                break;
+            }
+        }
+    })?;
+    let mut out = io::stdout().lock();
+    loop {
+        let next = tokio::select! {
+            biased;
+            _ = interrupt.recv() => return Ok(()),
+            _ = terminate.recv() => return Ok(()),
+            line = lines.recv() => line.ok_or("input reader stopped")??,
+        };
+        let Some(mut line) = next else { return Ok(()) };
+        if line.ends_with('\n') {
+            line.pop();
+            if line.ends_with('\r') {
+                line.pop();
+            }
+        }
+        position = position.checked_add(1).ok_or("event sequence exhausted")?;
+        let reply = offline_reply(line, position);
+        writer.advance(stream, position)?;
+        if let Some(reply) = reply {
+            writeln!(out, "{reply}")?;
+            out.flush()?;
+        }
+    }
+}
+
+fn listen(mode: ListenMode) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let profile = Profile::from_env()?;
+    let _lock = profile.lock()?;
+    let mut db = profile.open()?;
+    if !db.has_session()? {
+        return Err("sign in with byte login first".into());
+    }
+    let bytes = db
+        .load_session(&profile.session_key(false)?)?
+        .ok_or("missing session")?;
+    db.upgrade()?;
+    byte_telegram::auth::listen(
+        &bytes,
+        &db,
+        mode,
+        || match mode {
+            ListenMode::Once => {
+                eprintln!("Byte · Send .ping to Saved Messages within two minutes.")
+            }
+            ListenMode::Continuous => {
+                eprintln!(
+                    "Byte · Listening for .ping, .help and .version in Saved Messages. Press Ctrl+C to stop."
+                )
+            }
+        },
+        route_saved,
+    )?;
+    match mode {
+        ListenMode::Once => println!("Byte · Sent pong to Saved Messages."),
+        ListenMode::Continuous => println!("Byte · Listener stopped."),
+    }
+    Ok(())
+}
+
+fn route_saved(id: i64, input: IncomingText) -> Option<OutgoingText> {
+    handle(
+        &Owner {
+            account_id: id,
+            author_id: id,
+        },
+        input,
+    )
+}
+
+fn queue_status() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let status = Profile::from_env()?.open()?.queue_status()?;
+    println!("Byte {} · Saved Messages queue", env!("CARGO_PKG_VERSION"));
+    println!(
+        "Pending: {}  Unconfirmed: {}  Rejected: {}",
+        status.pending, status.uncertain, status.rejected
+    );
+    if status.recovery_gaps > 0 {
+        println!(
+            "RecoveryGap: {}  Run byte queue reconcile.",
+            status.recovery_gaps
+        );
+    }
+    if status.inbox > 0 {
+        println!("Inbox events awaiting processing: {}", status.inbox);
+    }
+    if status.wait_seconds > 0 {
+        println!("Longest send wait: {}s", status.wait_seconds);
+    }
+    if status.uncertain > 0 {
+        println!(
+            "Stop the listener and run byte queue reconcile. Unconfirmed sends are not retried."
+        );
+    }
+    Ok(())
+}
+
+fn reconcile() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let profile = Profile::from_env()?;
+    let _lock = profile.lock()?;
+    let mut db = profile.open()?;
+    let status = db.queue_status()?;
+    if status.uncertain == 0 && status.recovery_gaps == 0 {
+        println!("No unconfirmed replies.");
+        return Ok(());
+    }
+    if !db.has_session()? {
+        return Err("sign in with byte login first".into());
+    }
+    let bytes = db
+        .load_session(&profile.session_key(false)?)?
+        .ok_or("missing session")?;
+    db.upgrade()?;
+    let matched = byte_telegram::auth::reconcile(&bytes, &db, route_saved)?;
+    let after = db.queue_status()?;
+    if status.recovery_gaps > after.recovery_gaps {
+        println!("Saved Messages history verified from the last checkpoint.");
+    }
+    println!("Matched: {matched}  Unconfirmed: {}", after.uncertain);
+    Ok(())
+}
