@@ -75,11 +75,10 @@ disabled in that stream, and built-ins such as `.ping` remain available.
 The stream exits unsuccessfully if any request failed. The single-message
 form still processes one request and exits.
 
-Absence of the required isolation disables echo execution. The worker
+Absence of the required isolation disables guest execution. The worker
 cannot open the profile, access Telegram or reach the host network. Built-in
-offline commands still work. The Linux sandbox and Wasmi limits support
-testing with controlled artifacts. Third-party installation is outside the
-supported workflow.
+offline commands still work. The Arch loader layout includes read-only mounts
+for the executable, glibc, OpenSSL and their runtime libraries.
 
 The guest receives the UTF-8 argument tail after `.echo `, or an empty
 string for `.echo`. The SDK exposes it as `Context::args()`. The handler
@@ -140,6 +139,111 @@ Combining private KV reads and outbound HTTPS grants can disclose private
 data to the approved external destination. The broker warns when it issues
 those grants to the same module and account.
 
+## Signed local modules
+
+Run `byte init` to prepare the profile, then enter commands in the same
+`byte run` process. `:module help` shows the available controls. Local
+module commands use the configured command prefix. For example, a module
+named `notes` registers `.notes` with the default prefix. The built-in
+`.note` keeps its own storage. Installed modules run only on simulated
+stdin input. Telegram commands and stateless `offline` never load them.
+
+```text
+:module trust notes PUBLIC_KEY_HEX
+:module stage /path/to/notes.bmod
+:module activate notes PACKAGE_SHA256
+:module status notes
+.notes example
+```
+
+Obtain the publisher's 64-digit raw Ed25519 public key through a trusted
+channel before pinning it. Each module name has one permanent publisher pin
+per profile, with at most 64 pins. A publisher may be pinned to several
+names. `:module revoke PUBLIC_KEY_HEX` permanently blocks that key across its
+pins in the current profile. Revoked code cannot run, activate, re-enable or
+roll back.
+
+Staging verifies the signed manifest and publisher, then checks the WASM
+in the worker. It prints a permission diff with `+` for new, `-` for removed
+and `=` for retained permissions, plus a SHA-256 digest of the staged file.
+Activation explicitly approves the exact digest and the complete displayed
+permission set. A signature and a pin alone grant no permissions. Use
+`:module reject NAME PACKAGE_SHA256` to discard the proposed package. The
+previously active package and its permissions continue to apply until
+activation succeeds.
+
+Each successful update requires a higher version and the same state schema.
+Activation commits the package, its granted permissions and a snapshot of
+the previous package and record in one SQLite transaction. A failed
+activation leaves the staged package available for retry. The following
+controls operate on the same live profile:
+
+| Control | Effect |
+| --- | --- |
+| `:module rollback NAME` | Restores the previous package, permissions and record as of the update. Consumes the rollback snapshot, clears staged code and discards record changes made since the update. |
+| `:module disable NAME` / `:module enable NAME` | Stops or resumes routing while retaining the package, permissions, record and rollback snapshot. Updates preserve a disabled module's disabled status. |
+| `:module remove NAME` | Removes active, staged and rollback packages and their permissions. Reinstalling with the same publisher and schema can reuse the saved record. |
+| `:module purge NAME` | Deletes the packages, permissions and record from the live profile. The publisher pin and revocation remain in force. |
+
+Calls and controls are serialized in `byte run`. An earlier call finishes
+within the worker deadline before a later control is processed. Guest traps,
+rejected effects and worker failures discard the reply and any requested
+write. After three consecutive invocation failures of an active package,
+`run` quarantines that package for the process. A successful call resets
+its failure count. Oversized arguments do not count as a failure. Other
+modules, built-ins and an updated package remain available. No background
+guest invocation, handle or workflow survives a call. The worker runs without
+a SQLite transaction. A permitted record replacement and its stdin cursor
+commit together before the reply is printed. The host prefixes every guest
+reply with `[module NAME]`.
+
+Packages, records, permissions and publisher trust are part of SQLite
+backup and restore. Restoring a snapshot also restores the trust decisions
+and rollback snapshot captured at backup time. Purging affects the live
+profile, and existing backups can still contain the deleted data. ABI v2
+supports one UTF-8 record per module in the local stdin profile. State
+schema changes require a fresh record after purge. Module records are
+stored as unencrypted text.
+
+### Package format and ABI v2
+
+A package is a single binary file with the following fields in order. All
+integers are unsigned and little-endian.
+
+| Field | Bytes | Value |
+| --- | ---: | --- |
+| Magic | 8 | ASCII `BYTEMOD1` |
+| ABI | 2 | 2 |
+| State schema | 2 | Nonzero compatibility number |
+| Version | 4 | Nonzero package revision |
+| Permissions | 1 | Bit 0 for `record.read`, bit 1 for `record.write`. All other bits are zero. |
+| Name length | 1 | 1–32 bytes |
+| Name | Variable | Lowercase ASCII, starting with a letter, followed by letters, digits or hyphens. Core names and `echo` are reserved. |
+| Publisher | 32 | Raw Ed25519 public key |
+| WASM | Variable | 1–262,144 bytes, ending 64 bytes before EOF |
+| Signature | 64 | Raw Ed25519 signature over every preceding byte, verified with OpenSSL |
+
+The maximum package size is 262,290 bytes. The exact WASM must contain one
+`byte.manifest` custom section holding the little-endian ABI 2 and the
+manifest's exact name bytes. Imports and start functions are forbidden.
+The worker checks the WASM and export types before calling guest functions.
+It uses the same isolation, fuel and memory limits as echo.
+
+The exports are `memory` (32-bit linear memory), `byte_buffer() -> i32` and
+`byte_invoke(i32) -> i32`. The buffer must have room for 4,102 bytes. The
+input is the byte size of a frame consisting of u16 version 2, two u16 field
+lengths, then the two UTF-8 fields in order. Each field is at most 2,048
+bytes. Input fields are the argument tail and the current record. The
+record field is empty when there is no record or the package lacks
+`record.read`. Result 0 means no reply or operation, -1 rejects the input
+frame, -2 signals handler failure, and a positive result is the byte size
+of the result frame in the same buffer. Its fields are a reply and an
+optional nonempty replacement record. Control characters, Unicode line
+separators and bidirectional controls in either result field reject the
+whole result. A write requires `record.write`. An empty field
+skips the corresponding reply or write. The host chooses the record owner
+and handles storage.
+
 ## Local storage
 
 On Linux, `byte init` creates private `byte` directories under the XDG config,
@@ -185,8 +289,8 @@ target/debug/byte doctor "$root/restored"
 ```
 
 `init` creates a SQLite settings database in WAL mode or checks an existing
-one and upgrades older schemas to v7 in a transaction. Run `init` before
-using `run` with an older profile. `doctor` checks permissions, schema
+one and upgrades older schemas to v8 in a transaction. Run `init` before
+using local module controls on an older profile. `doctor` checks permissions, schema
 version, WAL mode and database integrity. It prints `ok` on success. Directories require mode 0700 and
 database files require 0600.
 
