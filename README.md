@@ -191,9 +191,9 @@ rejected effects and worker failures discard the reply and any requested
 write. After three consecutive invocation failures of an active package,
 `run` quarantines that package for the process. A successful call resets
 its failure count. Oversized arguments do not count as a failure. Other
-modules, built-ins and an updated package remain available. No background
-guest invocation, handle or workflow survives a call. The worker runs without
-a SQLite transaction. A permitted record replacement and its stdin cursor
+modules, built-ins and an updated package remain available. The worker runs
+without a SQLite transaction. ABI v3 can leave host operations or durable
+workflow steps behind when the worker exits. A permitted record replacement and its stdin cursor
 commit together before the reply is printed. The host prefixes every guest
 reply with `[module NAME]`.
 
@@ -205,7 +205,7 @@ supports one UTF-8 record per module in the local stdin profile. State
 schema changes require a fresh record after purge. Module records are
 stored as unencrypted text.
 
-### Package format and ABI v2
+### Package format
 
 A package is a single binary file with the following fields in order. All
 integers are unsigned and little-endian.
@@ -213,10 +213,10 @@ integers are unsigned and little-endian.
 | Field | Bytes | Value |
 | --- | ---: | --- |
 | Magic | 8 | ASCII `BYTEMOD1` |
-| ABI | 2 | 2 |
+| ABI | 2 | 2 or 3 |
 | State schema | 2 | Nonzero compatibility number |
 | Version | 4 | Nonzero package revision |
-| Permissions | 1 | Bit 0 for `record.read`, bit 1 for `record.write`. All other bits are zero. |
+| Permissions | 1 | Bits 0 and 1 request `record.read` and `record.write`. ABI v3 also uses bits 2–6 for `operations`, `workflow`, `history`, `tl` and `media.copy`, respectively. Unused bits must be zero. |
 | Name length | 1 | 1–32 bytes |
 | Name | Variable | Lowercase ASCII, starting with a letter, followed by letters, digits or hyphens. Core names and `echo` are reserved. |
 | Publisher | 32 | Raw Ed25519 public key |
@@ -224,16 +224,17 @@ integers are unsigned and little-endian.
 | Signature | 64 | Raw Ed25519 signature over every preceding byte, verified with OpenSSL |
 
 The maximum package size is 262,290 bytes. The exact WASM must contain one
-`byte.manifest` custom section holding the little-endian ABI 2 and the
-manifest's exact name bytes. Imports and start functions are forbidden.
+`byte.manifest` custom section holding the little-endian ABI number and the
+manifest's exact name bytes. Start functions are forbidden. ABI v2 has
+no imports. ABI v3 may import only `byte.exchange(i32, i32) -> i32`.
 The worker checks the WASM and export types before calling guest functions.
 It uses the same isolation, fuel and memory limits as echo.
 
 The exports are `memory` (32-bit linear memory), `byte_buffer() -> i32` and
 `byte_invoke(i32) -> i32`. The buffer must have room for 4,102 bytes. The
 input is the byte size of a frame consisting of u16 version 2, two u16 field
-lengths, then the two UTF-8 fields in order. Each field is at most 2,048
-bytes. Input fields are the argument tail and the current record. The
+lengths, then the two UTF-8 fields in order. Both package ABIs use this
+frame. Each field is at most 2,048 bytes. Input fields are the argument tail and the current record. The
 record field is empty when there is no record or the package lacks
 `record.read`. Result 0 means no reply or operation, -1 rejects the input
 frame, -2 signals handler failure, and a positive result is the byte size
@@ -243,6 +244,69 @@ separators and bidirectional controls in either result field reject the
 whole result. A write requires `record.write`. An empty field
 skips the corresponding reply or write. The host chooses the record owner
 and handles storage.
+
+### ABI v3 operations and workflows
+
+Use `byte_sdk::advanced_module!` for ABI v3. Its handler takes
+`byte_sdk::advanced::Context`. The worker accepts up to 32 host calls per
+invocation. Each call uses a separate 4,096-byte buffer and the existing
+worker time, fuel and memory limits. The host checks approved permissions
+and the current installed generation.
+
+`start_timer` runs a volatile host operation for up to one second and
+returns an opaque handle. Use `wait` for one handle, `join` for results in
+input order, `wait_any` or `next_completed` for the earliest completion,
+and `cancel` for one or more handles. Each wait is capped at 250 ms.
+A join can return success, failure and pending entries together. Reading a
+completed result consumes it. Pending entries can be polled again. The
+broker reserves slots and payload bytes before launching work, with up to
+eight operations and 16 KiB per module and account, and 32 operations and
+64 KiB total. Timer results can carry up to 480 bytes and expire 30 seconds
+after start. Handles are scoped to the module, account, chat and installed
+generation. They become invalid when `byte run` exits.
+
+`reminder` and `bot_dialog` schedule a durable step in SQLite schema 9.
+Run `byte init` on an existing profile to upgrade it before staging ABI v3.
+A successful invocation may schedule one step, with at most eight pending
+steps per module and account and 128 per profile. Its record update, stdin
+position and new step commit together. During the wait there is no guest
+instance. The scheduler can wake without another stdin line and starts a
+new worker. At wake, the SDK exposes a reminder, response or timeout through
+`Context::event()`. Disable, remove, purge, replacement, rollback and
+publisher revocation discard pending work for the affected installed
+generation. Enabling or rolling back code starts a new generation.
+
+The simulated dialog prompt is printed as `[dialog ID] BODY`. Submit a
+response as `:dialog ID TEXT` in the same profile. The matching response
+and deadline compete for a single transition. An expired or previously
+handled response has no effect. If the process stops after claiming a prompt
+and before confirming its output, the prompt is treated as uncertain and
+will never be sent again automatically. A matching response can still
+resolve it before the deadline. Committed outcomes survive restart. Guest
+replies to stdout can be lost when a process stops after committing the
+step and before printing it.
+
+### ABI v3 history and media
+
+In `byte run`, `:history text TEXT` and `:history media TEXT` insert
+synthetic history records. The media form uses the UTF-8 bytes as the
+synthetic payload. History retains the last 64 records in memory. SDK
+history reads return up to eight records with host-side text or media
+filtering. The separately granted `tl` permission admits only the
+canonical layer 233 `messages.getHistory` constructor with
+`inputPeerSelf`, a nonnegative offset ID and a limit of 1–8. Other fields
+must be zero. The host validates the complete TL object and applies the
+same typed history path.
+
+With `media.copy`, the guest can copy a synthetic media record or spool its
+bytes through a bounded host transfer and receive the byte count. The
+spool uses one chunk of up to 4 KiB at a time and an anonymous temporary file
+that closes on completion, transfer error or cancellation. The trusted
+Telegram adapter supports Saved Messages photo and document copy using
+Telegram's existing media reference, and download up to 8 MiB. A copy whose
+send result is uncertain returns a distinct status and the broker does not
+retry it automatically. The live Telegram commands do not call the module
+broker. The guest receives no session, file paths or SQL access.
 
 ## Local storage
 
@@ -289,7 +353,7 @@ target/debug/byte doctor "$root/restored"
 ```
 
 `init` creates a SQLite settings database in WAL mode or checks an existing
-one and upgrades older schemas to v8 in a transaction. Run `init` before
+one and upgrades older schemas to v9 in a transaction. Run `init` before
 using local module controls on an older profile. `doctor` checks permissions, schema
 version, WAL mode and database integrity. It prints `ok` on success. Directories require mode 0700 and
 database files require 0600.
