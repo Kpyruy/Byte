@@ -1,5 +1,6 @@
 //! Telegram transport and offline adapter.
 pub mod auth;
+pub mod module_transport;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Origin {
     User,

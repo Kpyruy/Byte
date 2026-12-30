@@ -1,5 +1,8 @@
 //! Host-only capability boundary. Workers never mint contexts or receive permits.
 mod https;
+pub mod module_transport;
+pub mod operations;
+pub mod transfer;
 
 use crate::storage::module_kv::ModuleKv;
 use byte_telegram::OutgoingText;
