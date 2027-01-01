@@ -13,6 +13,7 @@ use std::{
 };
 use tokio::signal::unix::{SignalKind, signal};
 
+mod doctor;
 mod echo;
 mod login;
 pub(crate) mod modules;
@@ -20,8 +21,8 @@ pub(crate) mod modules;
 const USAGE: &str = "Usage: byte offline <message>
        byte offline --echo [message]
        byte init [data-dir]
-       byte doctor [data-dir]
-       byte doctor --worker
+       byte doctor [--details] [data-dir]
+       byte doctor --worker [--details]
        byte queue [reconcile]
        byte config [prefix <. | ! | /> | language <en | uk>]
        byte acl <allow | deny> <private-user-id>
@@ -63,9 +64,8 @@ pub fn run() -> ExitCode {
                 }
             }),
         (Some("init"), []) => Profile::from_env().and_then(|p| p.init()),
-        (Some("doctor"), []) => Profile::from_env()
-            .and_then(|p| p.open())
-            .map(|_| println!("ok")),
+        (Some("doctor"), []) => doctor::profile(false),
+        (Some("doctor"), [flag]) if flag == "--details" => doctor::profile(true),
         (Some("login"), [flag]) if flag == "--web" => crate::web::run_auth(),
         (Some("login"), [flag]) if flag == "--qr" => login::telegram_qr(),
         (Some("helper"), []) => crate::helper::run(),
@@ -93,10 +93,12 @@ pub fn run() -> ExitCode {
         (Some("run"), []) => run_offline(),
         (Some("init"), [dir]) => Storage::init(Path::new(dir)),
         (Some("worker"), []) if crate::worker::check_process().is_ok() => crate::worker::serve(),
-        (Some("doctor"), [flag]) if flag == "--worker" => {
-            crate::worker::doctor().map(|()| println!("ok"))
+        (Some("doctor"), [flag]) if flag == "--worker" => doctor::worker(false),
+        (Some("doctor"), [worker, flag]) if worker == "--worker" && flag == "--details" => {
+            doctor::worker(true)
         }
-        (Some("doctor"), [dir]) => Storage::open(Path::new(dir)).map(|_| println!("ok")),
+        (Some("doctor"), [flag, dir]) if flag == "--details" => doctor::data(Path::new(dir), true),
+        (Some("doctor"), [dir]) => doctor::data(Path::new(dir), false),
         (Some("backup"), [dir, dest]) => {
             Storage::open(Path::new(dir)).and_then(|db| db.backup(Path::new(dest)))
         }
