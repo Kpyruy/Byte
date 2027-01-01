@@ -20,6 +20,162 @@ Pass the entire message as one argument. In the stateless offline preview, `.pin
 `.help` and `.version` return a connectivity check, the command list and
 the application version. Other messages produce no output.
 
+## Install a Linux build
+
+### Ubuntu 24.04 x86-64
+
+Use the build linked against OpenSSL 3. If you have the verified
+`Byte-Ubuntu-24.04.run` installer, run it as your regular login user
+from an interactive SSH terminal with a systemd user manager.
+
+```sh
+bash ./Byte-Ubuntu-24.04.run
+"$HOME/.local/bin/byte" login --qr
+```
+
+The installer checks the embedded binary, installs Bubblewrap through
+apt if missing and runs the sandbox check. On hosts restricting user
+namespaces it may ask for administrator approval to install a dedicated
+root-owned Bubblewrap copy and its AppArmor profile. The profile grants
+user namespace creation to that copy. Anyone in the account's private
+group can run it. The system Bubblewrap profile and global sysctl stay
+unchanged. Keep the dedicated copy updated when Bubblewrap changes.
+The installer refuses to overwrite a different binary or sandbox.
+It initializes a new profile and leaves existing databases in place.
+Review the upgrade steps below for an existing installation.
+
+### Manual installation
+
+The tested target is x86-64 Linux with glibc. A prebuilt host with embedded
+web assets needs no Rust, Node.js or Python at runtime. Check the build's
+library list against the target, including the OpenSSL major version.
+Install system CA certificates. Signed modules also need a user systemd
+manager, cgroup v2 with memory and task limits, user namespaces, Bubblewrap
+and the paths listed under Worker isolation.
+
+Before running a candidate, obtain the expected Ed25519 public key from a
+trusted channel. Compare its fingerprint independently. A public key in
+the same download alone cannot authenticate its origin. With OpenSSL 3+
+and GNU coreutils, run these checks inside the unpacked directory.
+
+```sh
+set -eu
+openssl pkeyutl -verify -pubin -inkey release.pub -rawin \
+  -in SHA256SUMS -sigfile SHA256SUMS.sig
+sha256sum --strict -c SHA256SUMS
+ldd ./byte
+```
+
+Resolve any missing libraries before continuing. For a first installation
+under your own account, use a private terminal and run
+
+```sh
+umask 077
+install -Dm755 ./byte "$HOME/.local/bin/byte"
+export PATH="$HOME/.local/bin:$PATH"
+byte init
+byte doctor --details
+byte doctor --worker --details
+byte offline .ping
+```
+
+Choose one sign-in method in the Telegram account section. Once
+`byte status` confirms authorization, `byte listen` accepts live commands.
+The installed Wasm workflow host uses `byte run` with local stdin.
+It does not dispatch installed modules on the Telegram listener.
+
+### Optional user service
+
+Use the same account and XDG directories as the interactive login.
+Stop any foreground listener first. Place this unit in
+`~/.config/systemd/user/byte.service`. It runs only the Telegram listener.
+
+```ini
+[Unit]
+Description=Byte Telegram listener
+StartLimitIntervalSec=300
+StartLimitBurst=3
+
+[Service]
+Type=exec
+UMask=0077
+ExecStartPre=%h/.local/bin/byte doctor
+ExecStart=%h/.local/bin/byte listen
+Restart=on-failure
+RestartSec=15
+TimeoutStopSec=90
+
+[Install]
+WantedBy=default.target
+```
+
+```sh
+systemctl --user daemon-reload
+systemctl --user enable --now byte.service
+systemctl --user status byte.service
+```
+
+This enables startup with the user manager. The manager may stop at logout.
+To stop the listener and remove automatic startup, run
+`systemctl --user disable --now byte.service`. Keep credentials out of
+service files. Run login, logout and database maintenance interactively
+with the listener stopped.
+
+### Upgrade and recovery
+
+1. Stop the listener, helper, Mini App and local runners. Wait for in-flight
+   operations to settle. Record the queue status with `byte queue`. Preserve
+   the previous executable, the configuration and the session key separately.
+2. With the **old** executable, make a standalone snapshot and rehearse
+   recovery in a fresh directory. This includes installed modules, pins,
+   grants, queued deliveries, workflows and the encrypted authorization.
+
+   ```sh
+   set -eu
+   umask 077
+   data="${XDG_DATA_HOME:-$HOME/.local/share}/byte"
+   drill=$(mktemp -d "$HOME/byte-recovery.XXXXXXXX")
+   byte backup "$data" "$drill/before"
+   byte restore "$drill/before" "$drill/check"
+   byte doctor "$drill/check"
+   ```
+
+3. Verify the new file and signature. With traffic still stopped, run
+   `./byte init`, `./byte doctor --details`, `./byte doctor --worker --details`
+   and `./byte queue`. Check the migration status and compare the queue.
+   Install the verified file and restart only the services you used.
+4. If checks fail **before traffic resumes**, preserve the failed data
+   directory. Use the previous executable to restore the previous snapshot
+   into an empty directory on the same filesystem. Check it with the old
+   doctor, restore the matching configuration and key, and switch the data
+   directory and executable back while all writers are stopped.
+5. **After new writes**, take a fresh backup and fix forward or reconcile
+   the new records first. Reverting the old snapshot can discard accepted
+   events or replay effects. Inspect uncertain deliveries before retrying.
+   Never run two instances with the same Telegram authorization.
+
+### Compatibility and changes
+
+| Guest ABI | Entry point | Available capabilities |
+| --- | --- | --- |
+| 1 | `offline --echo` | Local example with no imports |
+| 2 | Signed package in `run` | Reply and approved record access |
+| 3 | Signed package in `run` or developer trial | Broker calls with explicit rights, durable steps on the installed host only |
+
+**0.1.0, unreleased.** The workspace includes Telegram sign-in and Saved
+Messages commands, isolated signed modules, SQLite recovery, the optional
+helper and two embedded web interfaces. Database schema 11 adds one-use
+workflow buttons. The current limits include 64 publisher bindings and
+8 MiB per media transfer. The 1 GiB experiment used a separate build.
+HTTP trials require explicit approval for one origin and guest digest.
+Local module buttons and synthetic media do not operate on live chats.
+
+**Security reports.** Use the repository's private vulnerability reporting
+form if available. Otherwise request a private contact from the maintainer
+before sharing details. Provide the affected version, platform, impact and
+a minimal synthetic reproduction. Never post credentials, session files,
+QR codes, message history or database snapshots in an issue.
+
 ## Local echo example
 
 With the `wasm32-unknown-unknown` standard library installed for your Rust
@@ -42,7 +198,8 @@ RUSTC_BOOTSTRAP=1 CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_LINKER=wasm-ld \
 ```
 
 The `--echo` preview looks for the release artifact at its default Cargo
-target path in the source checkout used to build the host. Use controlled artifacts
+target path relative to the current working directory. Run it from a trusted
+workspace root. Use controlled artifacts
 from a checkout you trust. If the artifact is missing,
 `.echo` produces no output. Built-in preview commands such as `.ping`
 still work. The preview uses synthetic input and writes any reply to stdout.
@@ -110,8 +267,8 @@ with fuel, memory, stack and compilation limits.
 
 The host binds echo to its synthetic account, invocation and original chat.
 An explicit one-use grant allows the broker to stage the reply for that chat.
-ABI v1 guests have no host imports. KV and HTTPS are host broker APIs for
-controlled callers. Their permissions are default-deny and scoped to the
+ABI v1 guests have no host imports. The host broker controls access to KV and
+HTTPS. Their permissions are default-deny and scoped to the
 host-provided module, account, chat, event and resource. Replacing a grant
 invalidates the previous generation. Each attempt spends quota, and reading
 or retrying an HTTPS result requires its original live grant. Each HTTPS
@@ -138,6 +295,384 @@ destination.
 Combining private KV reads and outbound HTTPS grants can disclose private
 data to the approved external destination. The broker warns when it issues
 those grants to the same module and account.
+
+## Develop a module locally
+
+Build Byte from the source checkout and keep that checkout available to the
+guest project. The SDK is private to the workspace. The generated project
+depends on the matching SDK version through a relative Cargo path. Use the
+same source revision for the host and SDK while developing.
+
+From the Byte checkout, with the sandbox requirements above and the
+`wasm32-unknown-unknown` target standard library installed:
+
+```sh
+cargo build --locked --offline -p byte
+byte_checkout="$PWD"
+byte="$byte_checkout/target/debug/byte"
+author_dir="$(mktemp -d)"
+cd "$author_dir"
+"$byte" module new jot jot "$byte_checkout"
+cd jot
+cargo generate-lockfile --offline
+cargo run --locked --offline --example mock
+cargo build --locked --offline --release --target wasm32-unknown-unknown
+
+wasm=target/wasm32-unknown-unknown/release/guest.wasm
+"$byte" module check jot "$wasm"
+"$byte" module try jot "$wasm" record.read,record.write 'Hello Byte' ''
+# Hello Byte
+# Hello Byte
+```
+
+On Arch Linux without a prebuilt Wasm standard library, the
+`rust-src` and `wasm-ld` command under “Local echo example” also works
+from the generated directory. Omit the echo-specific `--manifest-path`.
+
+`module new` requires a destination directory that does not exist. The
+generated ABI v3 handler echoes and saves a nonempty argument, and uses an
+empty argument to read the note. The native `advanced::MockCtx` runs the
+same handler and returns a reply and proposed record replacement. Its
+host calls return permission denied.
+
+`module check` verifies the named ABI v3 manifest and worker entry points.
+`module try` processes the given argument strings in order through the
+isolated worker. Byte signs a temporary package in memory and verifies it
+through the regular package admission path. The trial uses a disposable
+database and synthetic account. Each argument runs in a fresh guest
+instance. The record carries over within that command only, with
+`record.read` and `record.write` granted explicitly. For example,
+`byte module try jot "$wasm" none 'Hello Byte'` fails because it requests
+a record write without the grant. Specify `none` or comma-separated
+permission names. The developer command accepts ABI v3 Wasm and does not
+produce a distributable signed package.
+
+`module try` exercises short operations and single-process record
+changes. Use the signed-module host described below for workflows that
+wake later or survive a restart. The guest SDK exposes timers, workflow
+events and bounded synthetic history and media operations. A separate trial
+option below grants one HTTPS GET to an approved origin. The helper's Telegram
+buttons are unavailable to guests. The SDK can pull synthetic media bytes using
+the separately approved `media.read` right.
+
+### Parallel timers and completion order
+
+Create a separate guest from the external author directory.
+
+```sh
+"$byte" module new timers timers "$byte_checkout"
+cd timers
+```
+
+Replace `src/lib.rs` with this handler. It starts both timers before waiting
+and removes each completed handle before asking for the next result. The
+completion index refers to the current pending list.
+
+```rust
+use byte_sdk::advanced::{Context, Error, host_abi};
+
+pub fn handle(ctx: &mut Context<'_>) -> Result<(), Error> {
+    let slow = ctx.start_timer(150, b"slow")?;
+    let fast = ctx.start_timer(5, b"fast")?;
+    let mut pending = vec![slow, fast];
+    let mut order = Vec::new();
+
+    while !pending.is_empty() {
+        let item = ctx
+            .next_completed(&pending, 250)?
+            .ok_or(Error(host_abi::PENDING))?;
+        pending.remove(item.index);
+        let payload = item.result?;
+        order.push(String::from_utf8(payload).map_err(|_| Error(host_abi::INVALID))?);
+    }
+
+    ctx.reply(&order.join(" then "));
+    Ok(())
+}
+
+byte_sdk::advanced_module!("timers", handle);
+```
+
+The generated native mock covers the note template. After replacing the
+handler, rebuild the Wasm and use the worker for the timer example.
+
+```sh
+cargo generate-lockfile --offline
+cargo build --locked --offline --release --target wasm32-unknown-unknown
+wasm=target/wasm32-unknown-unknown/release/guest.wasm
+"$byte" module check timers "$wasm"
+"$byte" module try timers "$wasm" operations ''
+# fast then slow
+"$byte" module try timers "$wasm" none ''
+# Fails because starting a timer requires operations.
+```
+
+### HTTPS GET in one trial
+
+From the external author directory, create a guest for the HTTPS example.
+
+```sh
+"$byte" module new httpsdemo httpsdemo "$byte_checkout"
+cd httpsdemo
+```
+
+Replace `src/lib.rs` with this handler. It replies with the response byte
+count. Prefix the URL with `twice ` to check the attempt limit.
+
+```rust
+use byte_sdk::advanced::{Context, Error, host_abi};
+
+pub fn handle(ctx: &mut Context<'_>) -> Result<(), Error> {
+    let args = ctx.args();
+    let second = args.strip_prefix("twice ");
+    let url = second.unwrap_or(args);
+    match ctx.https_get(url) {
+        Ok(body) => {
+            if second.is_some() {
+                match ctx.https_get(url) {
+                    Err(Error(host_abi::LIMIT)) => {}
+                    Err(error) => return Err(error),
+                    Ok(_) => return Err(Error(host_abi::FAILED)),
+                }
+            }
+            ctx.reply(&format!("Received {} bytes", body.len()));
+        }
+        Err(Error(host_abi::DENIED)) => ctx.reply("HTTPS denied"),
+        Err(Error(host_abi::LIMIT)) => ctx.reply("HTTPS limit exceeded"),
+        Err(error) => return Err(error),
+    }
+    Ok(())
+}
+
+byte_sdk::advanced_module!("httpsdemo", handle);
+```
+
+```sh
+cargo generate-lockfile --offline
+cargo build --locked --offline --release --target wasm32-unknown-unknown
+wasm=target/wasm32-unknown-unknown/release/guest.wasm
+"$byte" module check httpsdemo "$wasm"
+"$byte" module try httpsdemo "$wasm" none 'https://example.com/'
+# HTTPS denied
+
+sha="$(sha256sum "$wasm" | cut -d ' ' -f 1)"
+# Sends a live request to example.com. Review the guest before granting access.
+"$byte" module try --allow-https https://example.com "$sha" \
+    httpsdemo "$wasm" none 'https://example.com/'
+```
+
+The grant covers a single argument invocation and the exact Wasm bytes
+identified by the lowercase SHA-256. The origin is an HTTPS DNS name and
+port, with 443 as the default. The URL supplied by the guest can contain a
+path and query at that origin. The guest can send its arguments or other data
+it can read to that destination. Byte supplies no credentials and gives the
+guest no direct socket access. The grant is discarded when the trial ends
+and is unavailable to installed modules.
+
+The broker applies the DNS, address, TLS and redirect checks described
+above. The trial allows one attempt with a two-second grant lifetime.
+A different origin is denied before DNS resolution. The guest receives a
+complete response body of at most 4,095 bytes. A larger body within the
+broker's 64 KiB limit returns `LIMIT`. A broker response error returns
+`FAILED`. The usual 2,048-byte limit for guest text replies still applies.
+
+### Reminder, dialog and button across restarts
+
+Return to the external author directory and create the workflow guest.
+
+```sh
+"$byte" module new agenda agenda "$byte_checkout"
+cd agenda
+```
+
+Replace `src/lib.rs` with the following code. An ordinary invocation
+schedules a step. An invocation with no arguments checks for a workflow
+event and handles the outcome.
+
+```rust
+use byte_sdk::advanced::{Context, Error, WorkflowKind, host_abi};
+
+pub fn handle(ctx: &mut Context<'_>) -> Result<(), Error> {
+    let scheduled = match ctx.args() {
+        "remind" => ctx.reminder(2_000, "Review the notes"),
+        "ask" => ctx.bot_dialog(8_000, "Approve the plan?"),
+        "button" => ctx.button(60_000, "Approve the plan?", "Approve"),
+        "button-short" => ctx.button(2_000, "Approve the plan?", "Approve"),
+        "" => {
+            if let Some(event) = ctx.event()? {
+                match event.kind {
+                    WorkflowKind::Reminder | WorkflowKind::Response => {
+                        ctx.reply(&event.body);
+                    }
+                    WorkflowKind::Timeout => ctx.reply("The request timed out."),
+                }
+            }
+            return Ok(());
+        }
+        _ => {
+            ctx.reply("Use remind, ask or button.");
+            return Ok(());
+        }
+    };
+    match scheduled {
+        Ok(()) => ctx.reply("Scheduled."),
+        Err(Error(host_abi::DENIED)) => ctx.reply("Workflow permission denied."),
+        Err(error) => return Err(error),
+    }
+    Ok(())
+}
+
+byte_sdk::advanced_module!("agenda", handle);
+```
+
+Use the same Cargo steps as for the timers and set `wasm` to the new
+`guest.wasm`. Run `"$byte" module check agenda "$wasm"`. Then run the
+following block from the new guest directory with Python 3 and OpenSSL
+installed. It generates an ephemeral publisher key and two test packages
+with the same guest. The first requests no rights. The second requests
+`workflow`. The script deletes the private key when it exits and prints the
+commands with the generated public key and package digests.
+
+```sh
+python3 - "$wasm" <<'PY'
+import hashlib
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+
+name = b"agenda"
+wasm = Path(sys.argv[1]).read_bytes()
+with tempfile.TemporaryDirectory() as work:
+    private = Path(work) / "publisher.pem"
+    source = Path(work) / "unsigned.bmod"
+    subprocess.run(["openssl", "genpkey", "-algorithm", "Ed25519", "-out", private], check=True)
+    public = subprocess.check_output(["openssl", "pkey", "-in", private, "-pubout", "-outform", "DER"])
+    prefix = bytes.fromhex("302a300506032b6570032100")
+    if len(public) != len(prefix) + 32 or not public.startswith(prefix):
+        raise SystemExit("Unexpected Ed25519 public key format")
+    for filename, version, rights in [("agenda-denied.bmod", 1, 0), ("agenda.bmod", 2, 8)]:
+        header = b"BYTEMOD1" + struct.pack("<HHIBB", 3, 1, version, rights, len(name))
+        signed = header + name + public[len(prefix):] + wasm
+        source.write_bytes(signed)
+        signature = subprocess.check_output([
+            "openssl", "pkeyutl", "-sign", "-rawin", "-inkey", private, "-in", source,
+        ])
+        if len(signature) != 64:
+            raise SystemExit("Unexpected Ed25519 signature length")
+        package = signed + signature
+        with Path(filename).open("xb") as file:
+            file.write(package)
+        if version == 1:
+            print(f":module trust agenda {public[len(prefix):].hex()}")
+        print(f":module stage {filename}")
+        print(f":module activate agenda {hashlib.sha256(package).hexdigest()}")
+PY
+```
+
+Start Byte against a fresh synthetic profile. Keep this shell and its XDG
+settings for every restart below.
+
+```sh
+scratch="$(mktemp -d)"
+export XDG_CONFIG_HOME="$scratch/config" XDG_DATA_HOME="$scratch/data"
+export XDG_CACHE_HOME="$scratch/cache" XDG_STATE_HOME="$scratch/state"
+"$byte" init
+"$byte" run
+```
+
+1. Paste the printed trust command and the first stage and activate commands.
+   Enter `.agenda remind`, `.agenda ask` and `.agenda button`. Each prints
+   `[module agenda] Workflow permission denied.`
+2. Paste the second stage and activate commands after reviewing the requested
+   `+workflow` permission. Enter `.agenda remind`. Once you see
+   `[module agenda] Scheduled.`, close stdin with Ctrl+D and run `"$byte" run`
+   again. Keep stdin open. Byte prints `[module agenda] Review the notes` once,
+   even if the deadline passed before startup.
+3. Enter `.agenda ask`. Byte prints `[dialog ID] Approve the plan?`. Before
+   eight seconds elapse, send `:dialog ID approved` with the printed ID.
+   Byte prints `[module agenda] approved` once. Resubmit the same response
+   and expect no output.
+4. Enter `.agenda ask` again, close stdin after the new prompt and reopen
+   `"$byte" run` with the same XDG directories. Leave stdin open and wait for
+   `[module agenda] The request timed out.` Byte shows a single prompt across
+   both runs and ignores late responses for that ID.
+5. Enter `.agenda button`. Byte prints `[button ID]` followed by a JSON
+   object with `label` and `prompt`. Restart Byte using the same profile.
+   Within 60 seconds of scheduling, enter `:press ID` with that ID.
+   Byte prints `[module agenda] Approve` once. A repeated press is silent.
+   Enter `.agenda button-short` and wait for the timeout to try expiry.
+
+Prompts, button presses, text responses and timeouts in this example use the
+local stdin/stdout workflow host. Restarting creates a new Wasm invocation
+for the saved result.
+Short timers use in-memory handles with a separate lifetime.
+
+### Pull synthetic media in chunks
+
+Create a `reader` guest with `"$byte" module new reader reader "$byte_checkout"`.
+In that project, replace `src/lib.rs` with the following code and build
+`guest.wasm` using the same Cargo steps as above.
+
+```rust
+use byte_sdk::advanced::{Context, Error, host_abi};
+
+pub fn handle(ctx: &mut Context<'_>) -> Result<(), Error> {
+    let (id, stop_early) = match ctx.args().strip_prefix("stop ") {
+        Some(id) => (id, true),
+        None => (ctx.args(), false),
+    };
+    let id = id.parse().map_err(|_| Error(host_abi::INVALID))?;
+    match ctx.open_media(id) {
+        Ok(()) => {}
+        Err(Error(host_abi::DENIED)) => {
+            ctx.reply("Media read denied.");
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    }
+
+    let mut summaries = Vec::new();
+    while let Some(chunk) = ctx.next_media_chunk()? {
+        if stop_early {
+            return Err(Error(host_abi::FAILED));
+        }
+        let text = std::str::from_utf8(&chunk).map_err(|_| Error(host_abi::INVALID))?;
+        let first = text.chars().next().ok_or(Error(host_abi::FAILED))?;
+        summaries.push(format!("{first}:{}", chunk.len()));
+    }
+    if ctx.next_media_chunk()?.is_some() {
+        return Err(Error(host_abi::FAILED));
+    }
+    ctx.reply(&format!("{} | EOF", summaries.join(", ")));
+    Ok(())
+}
+
+byte_sdk::advanced_module!("reader", handle);
+```
+
+This example summarizes ASCII fixtures. Compute over raw bytes when UTF-8
+characters may cross a chunk boundary.
+
+Use the Python signing block in “Reminder and dialog across restarts” with
+`name = b"reader"`, `("reader-copy.bmod", 1, 64)` and
+`("reader.bmod", 2, 128)`. Change `agenda` to `reader` in the printed
+commands. Start a fresh temporary profile as shown in that section. Paste
+the trust command and the first stage and activate commands to approve
+`media.copy`, then use these shell commands to build a synthetic stdin line:
+
+```sh
+python3 -c 'print(":history media " + "A" * 256 + "B" * 256 + "C" * 17)'
+```
+
+Paste the generated line into `byte run` and use the ID it prints.
+With only `media.copy`, `.reader ID` prints
+`[module reader] Media read denied.` Stage and activate the second package
+in that same process after reviewing `-media.copy +media.read`.
+Now `.reader ID` prints `[module reader] A:256, B:256, C:17 | EOF`.
+`.reader stop ID` fails after the first chunk. Run `.reader ID` again
+to read the item from the beginning with a fresh invocation.
 
 ## Signed local modules
 
@@ -216,7 +751,7 @@ integers are unsigned and little-endian.
 | ABI | 2 | 2 or 3 |
 | State schema | 2 | Nonzero compatibility number |
 | Version | 4 | Nonzero package revision |
-| Permissions | 1 | Bits 0 and 1 request `record.read` and `record.write`. ABI v3 also uses bits 2–6 for `operations`, `workflow`, `history`, `tl` and `media.copy`, respectively. Unused bits must be zero. |
+| Permissions | 1 | Bits 0 and 1 request `record.read` and `record.write`. ABI v3 also uses bits 2–7 for `operations`, `workflow`, `history`, `tl`, `media.copy` and `media.read`, respectively. In ABI v2, unused bits must be zero. |
 | Name length | 1 | 1–32 bytes |
 | Name | Variable | Lowercase ASCII, starting with a letter, followed by letters, digits or hyphens. Core names and `echo` are reserved. |
 | Publisher | 32 | Raw Ed25519 public key |
@@ -266,6 +801,8 @@ after start. Handles are scoped to the module, account, chat and installed
 generation. They become invalid when `byte run` exits.
 
 `reminder` and `bot_dialog` schedule a durable step in SQLite schema 9.
+For reminders, dialogs and buttons, pass a delay of 1 to 2,592,000,000 ms
+(30 days) and a message of 1 to 2,048 UTF-8 bytes without control characters.
 Run `byte init` on an existing profile to upgrade it before staging ABI v3.
 A successful invocation may schedule one step, with at most eight pending
 steps per module and account and 128 per profile. Its record update, stdin
@@ -285,6 +822,16 @@ will never be sent again automatically. A matching response can still
 resolve it before the deadline. Committed outcomes survive restart. Guest
 replies to stdout can be lost when a process stops after committing the
 step and before printing it.
+
+`button` also requires the `workflow` right and SQLite schema 11. Run
+`byte init` to upgrade an existing synthetic profile. Each step carries
+one button with a label of up to 64 UTF-8 bytes and a prompt of up to
+2,048 UTF-8 bytes. The local host binds the press to the emitted ID, the
+synthetic account and chat, and the active module generation. The guest
+receives a `Response` event with the saved label, or a `Timeout` event
+with the prompt. `:dialog` accepts text dialogs only. A button can be
+pressed after its output has been confirmed and before its deadline.
+If output was interrupted, the button expires without being reissued.
 
 ### ABI v3 history and media
 
@@ -306,7 +853,133 @@ Telegram adapter supports Saved Messages photo and document copy using
 Telegram's existing media reference, and download up to 8 MiB. A copy whose
 send result is uncertain returns a distinct status and the broker does not
 retry it automatically. The live Telegram commands do not call the module
-broker. The guest receives no session, file paths or SQL access.
+broker. The guest receives no session, file paths, URLs or SQL access.
+
+`media.read` grants byte access independently of `media.copy`. A guest can
+open one existing synthetic media item (up to 2,048 bytes) per invocation.
+Byte spools the bounded payload to an anonymous host file and returns up to
+256 bytes per `next_media_chunk` call. Reads are driven by the caller and do
+not prefetch chunks. `None` marks EOF. Byte closes the file at EOF or when
+the invocation exits, including guest failure. The stream cannot be carried
+to the next invocation and does not support seeking.
+
+## Web sign-in and control panel
+
+Build both web entry points before building Byte with web assets. Use Node.js
+20.19+ or 22.12+ and npm. The Rust build reads the generated assets locally.
+It never runs npm or downloads frontend dependencies. Without the assets,
+the Rust-only binary still builds and refuses to start either web listener.
+
+```sh
+npm --prefix web ci
+npm --prefix web run build
+cargo fetch --locked
+cargo build --workspace --locked --offline
+```
+
+For a synthetic preview, run `npm --prefix web run preview -- --port 5187`
+and open `http://127.0.0.1:5187/auth/` or
+`http://127.0.0.1:5187/miniapp/`. The preview contains in-memory sample data
+and never contacts Byte or Telegram. The sign-in preview uses simulation
+buttons and does not collect credentials. Production builds omit preview mode.
+Both interfaces provide English, Ukrainian and Russian display strings.
+The separate bot command language setting supports English and Ukrainian.
+
+### Local web sign-in
+
+`byte login --web` requires an initialized profile with no saved session and
+a local terminal. Enter your Telegram application API ID and hash at the
+masked prompts. Open the one-time address shown in that terminal. Use a
+Telegram QR scan or your international phone number, then enter the login
+code and cloud password if Telegram requests them. For an existing or
+revoked saved session, use `byte login`.
+
+The temporary listener binds only to IPv4 loopback on a random port and
+checks the exact Host and Origin. The one-time launch secret is carried in
+the URL fragment and removed from the address bar. Subsequent requests
+use a bearer held in browser memory. The listener remains available while
+you enter a code or a cloud password. Byte shows the time until a Telegram
+QR code expires and hides it until refresh when that time runs out. A
+Telegram scan confirmation switches the browser to account verification.
+Byte starts preparing the Telegram connection when the one-time launch
+address is accepted. QR and phone requests still require a user choice.
+A request uses a fresh connection if preparation has not completed. When Telegram
+specifies a rate-limit wait, Byte shows the countdown and enables Retry
+once it ends. Network timeouts still apply. A failed attempt can return to the method
+picker in the same window and never resends a login code automatically.
+When Telegram rejects the cloud password, Byte requests a fresh challenge
+in the same sign-in and waits for you to enter the password again. Check
+Telegram Settings → Devices if authorization or session storage was
+uncertain before trying again.
+
+The listener stops on success, cancellation or Ctrl+C. The profile lock
+remains held until the sign-in worker exits. A confirmed authorization is
+saved in Byte's encrypted session store.
+
+### Helper bot and Mini App
+
+Run `byte init` to upgrade the database. Both processes read the helper
+credential from the path in `BYTE_BOT_TOKEN_FILE` when set, or from
+`$XDG_CONFIG_HOME/byte/helper.token` by default. Byte requires a regular
+private file with mode 0400 or 0600. The processes use the saved Byte
+session to identify the profile owner. Replacing the saved session
+invalidates existing panel authorization and stops a helper bound to the
+old session.
+
+When the default file is absent, an explicit `byte helper` invocation
+can create one bot through the saved owner's verified @BotFather chat.
+It proceeds from a recognized idle conversation, sends `/newbot`, follows
+the expected English prompts, and checks the new bot ID and username
+through Bot API `getMe` before publishing a private file. Initial
+provisioning requires exclusive access to the profile. A durable attempt
+marker blocks automatic repetition after interruption or an uncertain
+result. If the flow encounters a different prompt, rate limit, or manual
+challenge, inspect the @BotFather chat and install the verified credential
+file yourself. An explicit missing path or an invalid or revoked credential
+requires correction. Mini App startup only reads the configured file.
+
+- `byte helper` starts the separate Bot API long poller. In the bot's private
+  chat, the owner can use `/start` and its one-use Status button. Status
+  shows an alert and updates the bot's original private message to confirm
+  that Byte has a saved local profile. It does not check live connectivity.
+  Use `/start` to replace buttons issued before message binding. The helper
+  claims each update before acting. Repeated update IDs and consumed or
+  expired callbacks have no effect. If a reply is uncertain after a restart,
+  the helper skips it. API failures are recorded as bounded error categories.
+- `byte miniapp 8900 https://byte.example` explicitly starts the panel on
+  `127.0.0.1:8900`. Configure your HTTPS reverse proxy to preserve the
+  configured Host and Origin, and configure your bot to open that HTTPS URL.
+  While Overview is visible, the panel samples the `byte miniapp` process
+  every five seconds. On Linux it shows resident memory in MiB, uptime and
+  CPU usage, where 100% equals one full CPU core. CPU needs two samples.
+  A dash means a reading is unavailable. Separate listeners and workers
+  are excluded. The local Vite preview uses sample values.
+  On Overview, select the card title to edit it directly. The editor
+  opens with the current name selected. Hover over or tap the card image
+  to reveal the settings
+  button. If the image is hidden, use the top of the card. In the editor,
+  rename the card, position the image, and choose which readings and labels
+  to display. You can also replace the readings with your own text.
+  Choose a preset or add a JPEG, PNG or WebP photo up to 8 MiB. The browser
+  stores the card preferences and a resized copy of your photo locally for
+  this site. It never uploads your photo. A different hostname has separate
+  preferences. Clearing site data removes them.
+  Preset artwork is optional and supplied at build time. Only include
+  images you intend to distribute with the panel.
+  The panel lists installed modules, approved permissions and recent helper
+  or module error categories. Changes to the command prefix and command
+  language save automatically to the same SQLite profile as the CLI.
+  The interface language stays on the device when local storage is available.
+  If a save cannot be confirmed, reopen the panel to check the stored values.
+  The panel validates Telegram's
+  signed launch data, requires the saved owner, accepts launch data under
+  two minutes old and gives the browser a five-minute session. Repeating
+  a launch or a settings action is rejected. Open the panel again from
+  Telegram when its session expires.
+
+Neither process starts automatically. The Mini App has no owner sign-in
+routes, and both listeners bind only to loopback. The panel does not probe
+Telegram for live connectivity.
 
 ## Local storage
 
@@ -331,7 +1004,10 @@ values stop startup without printing the supplied value.
 `run` numbers input lines across restarts. Settings, sessions, delivery
 records and cursors share a bounded queue and one SQLite worker per open
 store. It commits each input position and any note change together before printing
-a reply. A write failure stops the run. A crash after commit can lose the
+a reply. When SQLite runs out of space, `byte run` pauses input and retries
+the database operation with a delay of up to two seconds. Free disk space
+to resume. Stopping while paused can discard uncommitted input.
+A crash after commit can lose the
 printed reply. Re-entering a line creates a new event.
 
 ```sh
@@ -353,14 +1029,15 @@ target/debug/byte doctor "$root/restored"
 ```
 
 `init` creates a SQLite settings database in WAL mode or checks an existing
-one and upgrades older schemas to v9 in a transaction. Run `init` before
+one and upgrades older schemas to v11 in a transaction. Run `init` before
 using local module controls on an older profile. `doctor` checks permissions, schema
 version, WAL mode and database integrity. It prints `ok` on success. Directories require mode 0700 and
 database files require 0600.
 
 `backup` uses SQLite's online backup API to write a standalone
 `backup.sqlite3` including committed WAL changes. `restore` creates a
-separate `byte.sqlite3`. Neither command overwrites an existing destination
+separate `byte.sqlite3` in a new or empty directory. It rejects snapshots
+with SQLite sidecars. Neither command overwrites an existing destination
 database. Use trusted snapshots only. Settings, ACL entries, delivery metadata
 and notes remain unencrypted.
 The offline command does not read or write this database.
@@ -376,6 +1053,16 @@ target/debug/byte init
 target/debug/byte login
 target/debug/byte status
 ```
+
+For terminal QR login use `byte login --qr` instead of `byte login`.
+Use an interactive UTF-8 terminal with true color and enough space for
+the entire code. Enter your Telegram application API ID and hash. On
+your signed-in phone open Telegram Settings → Devices → Link Desktop
+Device and scan the code. Enter your cloud password in the terminal if
+requested. Keep the screen private and never record or share the QR.
+Byte refreshes expired codes automatically. Ctrl+C cancels the attempt.
+An authorized profile reuses its existing session. A revoked profile
+can only be signed back in as the same owner.
 
 On first login, enter the API ID, API hash, international phone number (with or without a leading `+`),
 Telegram code and, if requested, your two-step verification password.
