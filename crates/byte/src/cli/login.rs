@@ -10,6 +10,8 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+mod qr;
+
 struct LoginUi {
     color: bool,
 }
@@ -99,8 +101,15 @@ impl LoginUi {
             };
             let prompt = format!("  {} {}  ", self.paint("1;96", "›"), label(field));
             let value = Zeroizing::new(
-                hidden_input::prompt_password_with_config(prompt, config.build())
-                    .map_err(|_| "Could not read terminal input")?,
+                hidden_input::prompt_password_with_config(prompt, config.build()).map_err(
+                    |error| {
+                        if error.kind() == io::ErrorKind::Interrupted {
+                            "Login cancelled"
+                        } else {
+                            "Could not read terminal input"
+                        }
+                    },
+                )?,
             );
             if value.is_empty() {
                 return Err("Login cancelled");
@@ -181,8 +190,19 @@ pub(super) fn preview() {
 }
 
 pub(super) fn telegram(cmd: &str) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    telegram_with(cmd, false)
+}
+
+pub(super) fn telegram_qr() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    telegram_with("login", true)
+}
+
+fn telegram_with(cmd: &str, qr: bool) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if cmd == "login" && (!io::stdin().is_terminal() || !io::stderr().is_terminal()) {
         return Err("login requires a private interactive terminal".into());
+    }
+    if qr {
+        qr::check_terminal()?;
     }
     let profile = Profile::from_env()?;
     let _lock = profile.lock()?;
@@ -200,9 +220,13 @@ pub(super) fn telegram(cmd: &str) -> Result<(), Box<dyn std::error::Error + Send
                 db.save_session(key, bytes)
                     .map_err(|_| "could not save the session")
             };
-            match previous {
-                Some(bytes) => auth::relogin(bytes, |field| ui.ask(field), save)?,
-                None => auth::login(|field| ui.ask(field), save)?,
+            if qr {
+                qr::login(&ui, previous, save)?;
+            } else {
+                match previous {
+                    Some(bytes) => auth::relogin(bytes, |field| ui.ask(field), save)?,
+                    None => auth::login(|field| ui.ask(field), save)?,
+                }
             }
             eprint!("{}", ui.success());
             if !io::stdout().is_terminal() {
