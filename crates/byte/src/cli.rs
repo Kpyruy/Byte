@@ -28,6 +28,8 @@ const USAGE: &str = "Usage: byte offline <message>
        byte run
        byte ping-once | listen
        byte login [--preview | --web | --qr] | status | logout
+       byte helper
+       byte miniapp <loopback-port> <https-origin>
        byte backup <data-dir> <backup-dir>
        byte restore <backup-dir> <data-dir>";
 
@@ -66,6 +68,14 @@ pub fn run() -> ExitCode {
             .map(|_| println!("ok")),
         (Some("login"), [flag]) if flag == "--web" => crate::web::run_auth(),
         (Some("login"), [flag]) if flag == "--qr" => login::telegram_qr(),
+        (Some("helper"), []) => crate::helper::run(),
+        (Some("miniapp"), [port, origin]) => match (
+            port.to_str().and_then(|port| port.parse::<u16>().ok()),
+            origin.to_str(),
+        ) {
+            (Some(port), Some(origin)) if port != 0 => crate::web::run_miniapp(port, origin),
+            _ => Err("expected loopback port and HTTPS origin".into()),
+        },
         (Some("login"), [flag]) if flag == "--preview" => {
             login::preview();
             return ExitCode::SUCCESS;

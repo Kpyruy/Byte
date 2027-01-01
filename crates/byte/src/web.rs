@@ -1,4 +1,5 @@
 mod auth;
+pub(crate) mod miniapp;
 
 use axum::{
     Router,
@@ -11,6 +12,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use tokio::net::TcpListener;
 
 pub(crate) use auth::run as run_auth;
+pub(crate) use miniapp::run as run_miniapp;
 pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 const ASSETS: &[(&str, &str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/byte-web.rs"));
 const DENIED: StatusCode = StatusCode::FORBIDDEN;
@@ -87,6 +89,10 @@ fn asset(path: &str) -> Response {
 
 async fn auth_asset(uri: axum::http::Uri) -> Response {
     scoped_asset(uri.path(), "/assets/auth.js")
+}
+
+async fn miniapp_asset(uri: axum::http::Uri) -> Response {
+    scoped_asset(uri.path(), "/assets/miniapp.js")
 }
 
 fn scoped_asset(path: &str, entry: &str) -> Response {
