@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <title>Byte</title>
+</head>
+<body>
+  <main id="app"></main>
+  <template id="auth-art">
+    <svg class="auth-art" viewBox="0 0 480 290" aria-hidden="true" focusable="false">
+      <defs>
+        <linearGradient id="glass-violet" x1="0" x2="1" y1=".9" y2=".1" gradientUnits="objectBoundingBox">
+          <stop class="fold-violet-start"/>
+          <stop class="fold-violet-end" offset="1"/>
+        </linearGradient>
+        <linearGradient id="glass-blue" x1="0" x2="1" y1="0" y2="1" gradientUnits="objectBoundingBox">
+          <stop class="fold-blue-start"/>
+          <stop class="fold-blue-end" offset="1"/>
+        </linearGradient>
+        <linearGradient id="glass-peach" x1="0" x2="1" y1=".9" y2=".1" gradientUnits="objectBoundingBox">
+          <stop class="fold-peach-start"/>
+          <stop class="fold-peach-end" offset="1"/>
+        </linearGradient>
+      </defs>
+      <path fill="url(#glass-violet)" d="M25 218C104 200 151 73 215 36c50-29 122-22 237 25l-83 47c-72-38-121-41-158-13C153 139 121 233 48 259Z"/>
+      <path fill="url(#glass-blue)" d="M25 218c79-18 126-145 190-182 13-7 26-12 40-15-64 48-38 145 22 161 50 13 111-17 163-48l-8 54c-61 40-129 66-188 46-50-17-76-63-75-117C123 172 97 241 48 259Z"/>
+      <path fill="url(#glass-peach)" d="M169 117c-1 54 25 100 75 117 59 20 127-6 188-46l-32 58c-63 30-120 40-170 19-60-26-80-77-61-148Z"/>
+      <path class="fold-seam" d="M25 218c79-18 126-145 190-182 50-29 122-22 237 25M169 117c-1 54 25 100 75 117 59 20 127-6 188-46M255 21c-64 48-38 145 22 161 50 13 111-17 163-48"/>
+    </svg>
+  </template>
+  <script type="module" src="./main.ts"></script>
+</body>
+</html>
