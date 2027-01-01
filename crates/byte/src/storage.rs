@@ -4,6 +4,7 @@ mod delivery;
 mod installed_modules;
 pub(crate) mod module_kv;
 mod session;
+pub mod web;
 pub mod workflows;
 mod writer;
 pub use cursor::Stream;
@@ -54,6 +55,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0007_commands.sql"),
     include_str!("../migrations/0008_modules.sql"),
     include_str!("../migrations/0009_workflows.sql"),
+    include_str!("../migrations/0010_web.sql"),
 ];
 
 fn migrate(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
@@ -107,9 +109,18 @@ fn validate(db: &Connection) -> Result<()> {
         db.prepare("SELECT generation FROM module_pins")?;
         db.prepare("SELECT id, module, generation, version, account, chat, deadline, kind, step, send, body, response FROM module_workflows")?;
     }
+    if version >= 10 {
+        db.prepare("SELECT scope,nonce,expires FROM web_replay")?;
+        db.prepare("SELECT bot,offset FROM helper_cursor")?;
+        db.prepare("SELECT bot,token,actor,action,expires FROM helper_callbacks")?;
+        db.prepare("SELECT id,category FROM web_errors")?;
+    }
     let status: String = db.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
     if status != "ok" {
         return Err("database integrity check failed".into());
+    }
+    if db.prepare("PRAGMA foreign_key_check")?.exists([])? {
+        return Err("database foreign key check failed".into());
     }
     Ok(())
 }
@@ -137,6 +148,10 @@ fn create(dir: &Path, name: &str, source: Option<&Connection>) -> Result<()> {
         _ => {}
     }
     private_dir(dir)?;
+    let _lock = lock(dir)?;
+    if name == DATABASE && source.is_some() && fs::read_dir(dir)?.next().transpose()?.is_some() {
+        return Err("restore destination must be empty".into());
+    }
     for suffix in ["", "-wal", "-shm", "-journal"] {
         match dir.join(format!("{name}{suffix}")).symlink_metadata() {
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
@@ -194,11 +209,28 @@ impl Storage {
 
     pub(crate) fn open_with_capacity(dir: &Path, capacity: usize) -> Result<Self> {
         let db = connect(dir, DATABASE, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        let mode: String = db.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
-        if mode != "wal" {
-            return Err("expected WAL mode".into());
-        }
+        require_mode(&db, "wal")?;
         Self::start_writer(db, capacity)
+    }
+
+    pub fn inspect(dir: &Path, key: Option<&SessionKey>) -> Result<DatabaseStatus> {
+        let db = connect(dir, DATABASE, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        require_mode(&db, "wal")?;
+        let schema = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        let has_session = schema >= 2
+            && db.query_row("SELECT EXISTS(SELECT 1 FROM session)", [], |row| row.get(0))?;
+        let session_verified = match (has_session, key) {
+            (true, Some(key)) => {
+                Some(session::read(&db, key).is_ok_and(|session| session.is_some()))
+            }
+            _ => None,
+        };
+        Ok(DatabaseStatus {
+            schema,
+            latest: MIGRATIONS.len() as u32,
+            has_session,
+            session_verified,
+        })
     }
 
     pub fn set(&self, key: &str, value: &str) -> Result<()> {
@@ -230,7 +262,34 @@ impl Storage {
     }
 
     pub fn restore(snapshot: &Path, dir: &Path) -> Result<()> {
+        private_dir(snapshot)?;
+        for suffix in ["-wal", "-shm", "-journal"] {
+            match snapshot
+                .join(format!("{SNAPSHOT}{suffix}"))
+                .symlink_metadata()
+            {
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+                Ok(_) => return Err("backup must be standalone without SQLite sidecars".into()),
+            }
+        }
         let db = connect(snapshot, SNAPSHOT, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        require_mode(&db, "delete")?;
         create(dir, DATABASE, Some(&db))
     }
+}
+
+pub struct DatabaseStatus {
+    pub schema: u32,
+    pub latest: u32,
+    pub has_session: bool,
+    pub session_verified: Option<bool>,
+}
+
+fn require_mode(db: &Connection, expected: &str) -> Result<()> {
+    let mode: String = db.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+    if mode != expected {
+        return Err("unexpected SQLite journal mode".into());
+    }
+    Ok(())
 }

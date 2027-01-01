@@ -106,7 +106,10 @@ impl Storage {
     }
 }
 
-fn read(db: &rusqlite::Connection, key: &SessionKey) -> Result<Option<Zeroizing<Vec<u8>>>> {
+pub(super) fn read(
+    db: &rusqlite::Connection,
+    key: &SessionKey,
+) -> Result<Option<Zeroizing<Vec<u8>>>> {
     let row = db
         .query_row(
             "SELECT nonce, ciphertext FROM session WHERE id=1",

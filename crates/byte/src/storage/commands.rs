@@ -28,6 +28,14 @@ pub(super) fn settings(db: &Connection) -> Result<Settings> {
     Ok(Settings { prefix, ukrainian })
 }
 
+pub(super) fn command_key(name: &str, value: &str) -> Result<&'static str> {
+    Ok(match (name, value) {
+        ("prefix", "." | "!" | "/") => "command-prefix",
+        ("language", "en" | "uk") => "command-language",
+        _ => return Err("expected prefix . ! / or language en uk".into()),
+    })
+}
+
 impl Storage {
     pub fn command_settings(&self) -> Result<(char, &'static str)> {
         self.call(|db| {
@@ -37,11 +45,7 @@ impl Storage {
     }
 
     pub fn set_command_setting(&self, name: &str, value: &str) -> Result<()> {
-        let key = match (name, value) {
-            ("prefix", "." | "!" | "/") => "command-prefix",
-            ("language", "en" | "uk") => "command-language",
-            _ => return Err("expected prefix . ! / or language en uk".into()),
-        };
+        let key = command_key(name, value)?;
         self.set(key, value)
     }
 

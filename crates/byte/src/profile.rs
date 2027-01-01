@@ -1,7 +1,8 @@
 use crate::storage::{Result, SessionKey, Storage, private_dir};
 use std::{
     env,
-    fs::{DirBuilder, File},
+    fs::{self, DirBuilder, File},
+    io,
     os::unix::fs::DirBuilderExt,
     path::PathBuf,
 };
@@ -55,12 +56,16 @@ impl Profile {
         for dir in [&self.config, &self.state, &self.cache, &self.data] {
             DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
         }
-        self.check_dirs()?;
+        self.check_dirs(true)?;
         Storage::init(&self.data)
     }
-    fn check_dirs(&self) -> Result<()> {
+    fn check_dirs(&self, cache_present: bool) -> Result<()> {
         let mut paths = std::collections::HashSet::new();
-        for dir in [&self.config, &self.state, &self.cache, &self.data] {
+        let cache = cache_present.then_some(&self.cache);
+        for dir in [&self.config, &self.state, &self.data]
+            .into_iter()
+            .chain(cache)
+        {
             private_dir(dir)?;
             if !paths.insert(dir.canonicalize()?) {
                 return Err("separate XDG profile directories required".into());
@@ -74,9 +79,25 @@ impl Profile {
             .recursive(true)
             .mode(0o700)
             .create(&self.cache)?;
-        self.check_dirs()?;
+        self.check_dirs(true)?;
         Storage::open_with_capacity(&self.data, self.writer_capacity)
     }
+
+    pub fn inspect(&self) -> Result<(crate::storage::DatabaseStatus, bool)> {
+        let cache = match fs::symlink_metadata(&self.cache) {
+            Ok(_) => true,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error.into()),
+        };
+        self.check_dirs(cache)?;
+        let key = self.session_key(false).ok();
+        Ok((Storage::inspect(&self.data, key.as_ref())?, cache))
+    }
+    pub fn helper_path(&self) -> Result<PathBuf> {
+        private_dir(&self.config)?;
+        Ok(self.config.join("helper.token"))
+    }
+
     pub fn session_key(&self, create: bool) -> Result<SessionKey> {
         private_dir(&self.config)?;
         if self.config.canonicalize()? == self.data.canonicalize()? {

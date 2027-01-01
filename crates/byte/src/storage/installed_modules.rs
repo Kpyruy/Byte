@@ -6,6 +6,7 @@ use super::{
 use crate::modules::{MAX_BINDINGS, Package, Rights, valid_name};
 use byte_telegram::fake;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior::Immediate};
+use std::sync::Arc;
 
 const STDIN: Stream = Stream {
     account_id: fake::ACCOUNT_ID,
@@ -117,7 +118,7 @@ fn selected(db: &Connection, name: &str, column: &str) -> Result<Vec<u8>> {
         .ok_or_else(|| format!("no {column} package").into())
 }
 
-fn checked(bytes: Vec<u8>, name: &str) -> Result<Package> {
+pub(super) fn checked(bytes: Vec<u8>, name: &str) -> Result<Package> {
     let package = Package::verify(bytes)?;
     if package.name() != name {
         return Err("module package name does not match its stored owner".into());
@@ -367,11 +368,12 @@ impl Storage {
     pub fn complete_module_step(
         &self,
         position: Option<u64>,
-        call: ModuleCall,
+        call: impl Into<Arc<ModuleCall>>,
         record: Option<String>,
         resume: Option<String>,
         draft: Option<Draft>,
     ) -> Result<()> {
+        let call = call.into();
         self.call(move |db| {
             let tx = db.transaction_with_behavior(Immediate)?;
             if workflows::available(&tx)?
