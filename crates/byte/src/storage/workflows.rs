@@ -15,10 +15,12 @@ impl std::fmt::Display for Full {
 }
 impl std::error::Error for Full {}
 
+#[derive(Clone)]
 pub struct Draft {
     deadline: i64,
     dialog: bool,
     body: String,
+    button_label: Option<String>,
 }
 
 impl Draft {
@@ -34,7 +36,19 @@ impl Draft {
             deadline: now()? + i64::try_from(delay.as_millis())?,
             dialog,
             body,
+            button_label: None,
         })
+    }
+
+    pub fn button(delay: Duration, body: String, label: String) -> Result<Self> {
+        if !(1..=byte_protocol::host_abi::MAX_BUTTON_LABEL).contains(&label.len())
+            || label.chars().any(char::is_control)
+        {
+            return Err("invalid workflow button label".into());
+        }
+        let mut draft = Self::new(true, delay, body)?;
+        draft.button_label = Some(label);
+        Ok(draft)
     }
 }
 
@@ -42,6 +56,7 @@ pub enum Wake {
     Send {
         id: String,
         body: String,
+        button_label: Option<String>,
         module: String,
         generation: i64,
         version: u32,
@@ -63,7 +78,11 @@ fn now() -> Result<i64> {
 }
 
 pub(super) fn available(db: &Connection) -> Result<bool> {
-    Ok(db.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))? >= 9)
+    Ok(schema(db)? >= 9)
+}
+
+fn schema(db: &Connection) -> Result<u32> {
+    Ok(db.query_row("PRAGMA user_version", [], |row| row.get(0))?)
 }
 
 pub(super) fn live(db: &Connection, module: &str, generation: i64) -> Result<bool> {
@@ -103,19 +122,31 @@ pub(super) fn insert(db: &Connection, call: &ModuleCall, draft: Draft) -> Result
     {
         return Err(Full.into());
     }
+    if let Some(label) = draft.button_label {
+        db.execute(
+            "UPDATE module_workflows SET button_label=?1 WHERE rowid=last_insert_rowid()",
+            [label],
+        )?;
+    }
     Ok(())
 }
 
 impl Storage {
+    pub fn workflow_buttons_available(&self) -> Result<bool> {
+        self.call(|db| Ok(schema(db)? >= 11))
+    }
+
     pub fn module_generation_live(&self, module: String, generation: i64) -> Result<bool> {
         self.call(move |db| live(db, &module, generation))
     }
 
     pub fn workflow_wake(&self) -> Result<(Option<Wake>, Option<Duration>)> {
         self.call(|db| {
-            if !available(db)? {
+            let version = schema(db)?;
+            if version < 9 {
                 return Ok((None, None));
             }
+            let button_label = if version >= 11 { "button_label" } else { "NULL" };
             let tx = db.transaction_with_behavior(Immediate)?;
             let now = now()?;
             tx.execute("DELETE FROM module_workflows AS w WHERE NOT EXISTS(
@@ -124,14 +155,15 @@ impl Storage {
                 AND m.enabled=1 AND k.revoked=0 AND p.generation=w.generation)", [])?;
             tx.execute("UPDATE module_workflows SET step=2 WHERE step=0 AND deadline<=?1", [now])?;
             let wake = tx.query_row(
-                "SELECT id, module, kind, step, body, response, generation, version FROM module_workflows
+                &format!("SELECT id, module, kind, step, body, response, generation, version, {button_label}
+                 FROM module_workflows
                  WHERE step<>0 OR (kind=1 AND send=0)
-                 ORDER BY deadline,id LIMIT 1", [], |r| {
+                 ORDER BY deadline,id LIMIT 1"), [], |r| {
                     let id = r.get(0)?;
                     let kind: u8 = r.get(2)?;
                     let step: u8 = r.get(3)?;
                     if step == 0 {
-                        Ok(Wake::Send { id, body: r.get(4)?, module: r.get(1)?, generation: r.get(6)?, version: r.get(7)? })
+                        Ok(Wake::Send { id, body: r.get(4)?, button_label: r.get(8)?, module: r.get(1)?, generation: r.get(6)?, version: r.get(7)? })
                     } else {
                         Ok(Wake::Resume {
                             id, module: r.get(1)?, generation: r.get(6)?, version: r.get(7)?,
@@ -183,20 +215,48 @@ impl Storage {
         id: String,
         body: String,
     ) -> Result<bool> {
+        self.workflow_input(stream, position, id, Some(body))
+    }
+
+    pub fn workflow_press(&self, stream: Stream, position: u64, id: String) -> Result<bool> {
+        self.workflow_input(stream, position, id, None)
+    }
+
+    fn workflow_input(
+        &self,
+        stream: Stream,
+        position: u64,
+        id: String,
+        body: Option<String>,
+    ) -> Result<bool> {
         self.call(move |db| {
             let tx = db.transaction_with_behavior(Immediate)?;
-            let accepted = available(&tx)?
+            let version = schema(&tx)?;
+            let input = match (version, body.as_deref()) {
+                (11.., None) => Some(("button_label", "send=2 AND button_label IS NOT NULL")),
+                (11.., Some(_)) => Some(("?2", "send<>0 AND button_label IS NULL")),
+                (9.., Some(_)) => Some(("?2", "send<>0")),
+                _ => None,
+            };
+            let mut accepted = false;
+            if let Some((response, predicate)) = input
                 && stream.account_id == ACCOUNT
                 && stream.source == "stdin"
                 && id.len() == 32
                 && id.bytes().all(|b| b.is_ascii_hexdigit())
-                && (1..=MAX_RESPONSE).contains(&body.len())
-                && !body.chars().any(char::is_control)
-                && tx.execute(
-                    "UPDATE module_workflows SET step=1,response=?2 WHERE id=?1 AND kind=1
-                     AND step=0 AND send<>0 AND deadline>?3 AND account=?4 AND chat=?5",
+                && body.as_ref().is_none_or(|body| {
+                    (1..=MAX_RESPONSE).contains(&body.len()) && !body.chars().any(char::is_control)
+                })
+            {
+                accepted = tx.execute(
+                    &format!(
+                        "UPDATE module_workflows SET step=1,response={response}
+                     WHERE id=?1 AND kind=1 AND step=0 AND deadline>?3 AND account=?4 AND chat=?5
+                     AND {predicate}"
+                    ),
                     (id, body, now()?, stream.account_id, CHAT),
                 )? == 1;
+            }
             advance(&tx, stream, position)?;
             tx.commit()?;
             Ok(accepted)

@@ -1,4 +1,4 @@
-use byte::broker::module_transport::Transport;
+use byte::broker::{module_transport::Transport, transfer::MAX_SYNTHETIC_MEDIA};
 use byte_protocol::host_abi as wire;
 use byte_telegram::module_transport::{HistoryFilter, HistoryMessage, HistoryQuery, MEDIA_CHUNK};
 use std::{
@@ -8,7 +8,6 @@ use std::{
 };
 
 const CAPACITY: usize = 64;
-const MEDIA_LIMIT: usize = 2048;
 
 #[derive(Clone, Default)]
 pub(super) struct History {
@@ -20,7 +19,7 @@ impl History {
     pub(super) fn insert(&mut self, text: &str, media: Option<Arc<[u8]>>) -> Result<i32, u8> {
         if media
             .as_ref()
-            .is_some_and(|media| media.len() > MEDIA_LIMIT)
+            .is_some_and(|media| media.len() > MAX_SYNTHETIC_MEDIA)
         {
             return Err(wire::LIMIT);
         }
@@ -33,6 +32,11 @@ impl History {
             media,
         ));
         Ok(self.sequence)
+    }
+
+    pub(super) fn media_bytes(&self, id: i32) -> Option<&[u8]> {
+        let (_, media) = self.rows.iter().find(|(row, _)| row.id == id)?;
+        media.as_deref()
     }
 
     fn source(&self, id: i32) -> Option<(HistoryMessage, Arc<[u8]>)> {

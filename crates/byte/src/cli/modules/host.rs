@@ -1,8 +1,9 @@
-use super::{History, Result, STDIN};
+use super::{History, Result, STDIN, trial_https::TrialHttps};
 use byte::{
     broker::{
         module_transport,
         operations::{Operations, Owner},
+        transfer::MediaStream,
     },
     modules::Rights,
     storage::{ModuleCall, Storage, workflows::Draft},
@@ -16,6 +17,8 @@ pub(crate) struct HostInvocation<'a> {
     operations: &'a mut Operations,
     history: &'a mut History,
     staged_history: Option<History>,
+    media: MediaStream,
+    pub(super) https: Option<(TrialHttps, [u8; 32])>,
     started: Vec<Handle>,
     owner: Owner,
     rights: Rights,
@@ -36,6 +39,8 @@ impl<'a> HostInvocation<'a> {
             operations,
             history,
             staged_history: None,
+            media: MediaStream::default(),
+            https: None,
             started: Vec::new(),
             owner: Owner {
                 module: call.package().name().into(),
@@ -88,7 +93,15 @@ impl<'a> HostInvocation<'a> {
             wire::START_TIMER | wire::WAIT | wire::JOIN | wire::NEXT_COMPLETED | wire::CANCEL => {
                 wire::RIGHT_OPERATIONS
             }
-            wire::REMINDER | wire::DIALOG | wire::EVENT => wire::RIGHT_WORKFLOW,
+            wire::REMINDER | wire::DIALOG | wire::BUTTON | wire::EVENT => wire::RIGHT_WORKFLOW,
+            wire::HTTPS_GET => {
+                self.require_live()?;
+                let (grant, fingerprint) = self.https.as_mut().ok_or(wire::DENIED)?;
+                let body = grant.get(&self.owner, *fingerprint, bytes).await?;
+                self.require_live()?;
+                return Ok(body);
+            }
+            wire::MEDIA_OPEN | wire::MEDIA_NEXT => wire::RIGHT_MEDIA_READ,
             wire::HISTORY | wire::TL | wire::COPY | wire::DOWNLOAD => {
                 self.require_live()?;
                 if op == wire::COPY && self.rights.permits(wire::RIGHT_COPY) {
@@ -157,19 +170,43 @@ impl<'a> HostInvocation<'a> {
                 let handles = handles(bytes).ok_or(wire::INVALID)?;
                 Ok(self.operations.cancel(&self.owner, &handles).await)
             }
-            wire::REMINDER | wire::DIALOG => {
+            wire::MEDIA_OPEN => {
+                let id = i32::from_le_bytes(bytes.try_into().map_err(|_| wire::INVALID)?);
+                if id <= 0 {
+                    return Err(wire::INVALID);
+                }
+                // Streams use the original synthetic chat history, scoped by this invocation.
+                let data = self.history.media_bytes(id).ok_or(wire::MISSING)?;
+                self.media.open(data)?;
+                Ok(Vec::new())
+            }
+            wire::MEDIA_NEXT if bytes.is_empty() => {
+                Ok(self.media.next_chunk()?.unwrap_or_default())
+            }
+            wire::REMINDER | wire::DIALOG | wire::BUTTON => {
                 if self.draft.is_some() {
                     return Err(wire::LIMIT);
                 }
                 let (delay, body) = delay(bytes).ok_or(wire::INVALID)?;
-                let body = std::str::from_utf8(body).map_err(|_| wire::INVALID)?;
-                if body.chars().any(crate::worker::unsafe_text) {
-                    return Err(wire::INVALID);
-                }
-                self.draft = Some(
-                    Draft::new(op == wire::DIALOG, delay, body.into())
-                        .map_err(|_| wire::INVALID)?,
-                );
+                let draft = if op == wire::BUTTON {
+                    if !self
+                        .db
+                        .workflow_buttons_available()
+                        .map_err(|_| wire::FAILED)?
+                    {
+                        return Err(wire::DENIED);
+                    }
+                    let (&len, body) = body.split_first().ok_or(wire::INVALID)?;
+                    let (label, prompt) = body.split_at_checked(len.into()).ok_or(wire::INVALID)?;
+                    Draft::button(
+                        delay,
+                        workflow_text(prompt)?.into(),
+                        workflow_text(label)?.into(),
+                    )
+                } else {
+                    Draft::new(op == wire::DIALOG, delay, workflow_text(body)?.into())
+                };
+                self.draft = Some(draft.map_err(|_| wire::INVALID)?);
                 Ok(Vec::new())
             }
             wire::EVENT if bytes.is_empty() => {
@@ -184,6 +221,14 @@ impl<'a> HostInvocation<'a> {
             _ => Err(wire::INVALID),
         }
     }
+}
+
+fn workflow_text(bytes: &[u8]) -> std::result::Result<&str, u8> {
+    let text = std::str::from_utf8(bytes).map_err(|_| wire::INVALID)?;
+    if text.chars().any(crate::worker::unsafe_text) {
+        return Err(wire::INVALID);
+    }
+    Ok(text)
 }
 
 fn delay(bytes: &[u8]) -> Option<(Duration, &[u8])> {

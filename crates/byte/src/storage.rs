@@ -56,6 +56,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0008_modules.sql"),
     include_str!("../migrations/0009_workflows.sql"),
     include_str!("../migrations/0010_web.sql"),
+    include_str!("../migrations/0011_workflow_buttons.sql"),
 ];
 
 fn migrate(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
@@ -114,6 +115,9 @@ fn validate(db: &Connection) -> Result<()> {
         db.prepare("SELECT bot,offset FROM helper_cursor")?;
         db.prepare("SELECT bot,token,actor,action,expires FROM helper_callbacks")?;
         db.prepare("SELECT id,category FROM web_errors")?;
+    }
+    if version >= 11 {
+        db.prepare("SELECT button_label FROM module_workflows")?;
     }
     let status: String = db.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
     if status != "ok" {

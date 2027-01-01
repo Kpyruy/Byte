@@ -1,5 +1,7 @@
+use super::RunDisk;
 mod history;
 mod host;
+mod trial_https;
 use history::History;
 pub(crate) use host::HostInvocation;
 
@@ -10,9 +12,9 @@ use byte::{
     storage::{ModuleAction, Storage, Stream, workflows::Wake},
 };
 use byte_telegram::fake;
-use std::{io::Write, path::Path};
+use std::{io::Write, path::Path, sync::Arc};
 
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+pub(super) type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 pub(super) const STDIN: Stream = Stream {
     account_id: fake::ACCOUNT_ID,
@@ -89,6 +91,7 @@ pub(super) struct Runtime {
 
 pub(super) async fn apply(
     db: &Storage,
+    disk: &RunDisk<'_>,
     runtime: &mut Runtime,
     position: u64,
     line: String,
@@ -102,10 +105,10 @@ pub(super) async fn apply(
         .strip_prefix(":module ")
         .or_else(|| (line == ":module").then_some(""))
     {
-        db.advance(STDIN, position)?;
+        disk.retry(|| db.advance(STDIN, position)).await?;
         return match control(db, command).await {
             Ok(reply) => {
-                host::invalidate(db, operations)?;
+                disk.retry(|| host::invalidate(db, operations)).await?;
                 Ok(Some(reply))
             }
             Err(error) => {
@@ -120,10 +123,17 @@ pub(super) async fn apply(
         .and_then(|line| line.split_once(' '))
     {
         if body.chars().any(worker::unsafe_text) {
-            db.advance(STDIN, position)?;
+            disk.retry(|| db.advance(STDIN, position)).await?;
         } else {
-            db.workflow_response(STDIN, position, id.into(), body.into())?;
+            disk.retry(|| db.workflow_response(STDIN, position, id.into(), body.into()))
+                .await?;
         }
+        return Ok(None);
+    }
+
+    if let Some(id) = line.strip_prefix(":press ") {
+        disk.retry(|| db.workflow_press(STDIN, position, id.into()))
+            .await?;
         return Ok(None);
     }
 
@@ -135,11 +145,11 @@ pub(super) async fn apply(
             "text" => None,
             "media" => Some(std::sync::Arc::from(text.as_bytes())),
             _ => {
-                db.advance(STDIN, position)?;
+                disk.retry(|| db.advance(STDIN, position)).await?;
                 return Ok(None);
             }
         };
-        db.advance(STDIN, position)?;
+        disk.retry(|| db.advance(STDIN, position)).await?;
         if text.chars().any(worker::unsafe_text) {
             return Ok(None);
         }
@@ -149,10 +159,10 @@ pub(super) async fn apply(
             .map(|id| format!("[history {id}]")));
     }
 
-    let (prefix, _) = db.command_settings()?;
+    let (prefix, _) = disk.retry(|| db.command_settings()).await?;
     if let Some(command) = line.strip_prefix(prefix) {
         let (name, args) = command.split_once(' ').unwrap_or((command, ""));
-        if let Some(call) = db.local_module(name.into())? {
+        if let Some(call) = disk.retry(|| db.local_module(name.into())).await? {
             let mut host = HostInvocation::new(db, operations, history, &call, None);
             match workers
                 .invoke(call.package(), args, call.readable_record(), &mut host)
@@ -160,7 +170,8 @@ pub(super) async fn apply(
             {
                 Ok((reply, record)) => {
                     let draft = host.take_draft();
-                    let committed = complete(db, Some(position), call, record, None, draft);
+                    let committed =
+                        complete(db, disk, Some(position), call, record, None, draft).await;
                     let accepted = matches!(committed, Ok(true));
                     host.finish(accepted).await;
                     if !committed? {
@@ -170,18 +181,20 @@ pub(super) async fn apply(
                 }
                 Err(error) => {
                     host.finish(false).await;
-                    db.advance(STDIN, position)?;
+                    disk.retry(|| db.advance(STDIN, position)).await?;
                     eprintln!("Module invocation failed: {error}");
+                    let _ = db.log_web_error("module_invocation");
                     return Ok(None);
                 }
             }
         }
     }
-    db.apply_stdin(position, line)
+    disk.retry(|| db.apply_stdin(position, line.clone())).await
 }
 
 pub(super) async fn wake(
     db: &Storage,
+    disk: &RunDisk<'_>,
     runtime: &mut Runtime,
     out: &mut impl Write,
     wake: Wake,
@@ -195,16 +208,28 @@ pub(super) async fn wake(
         Wake::Send {
             id,
             body,
+            button_label,
             module,
             generation,
             version,
         } => {
-            if current_workflow_module(db, &module, generation, version)?.is_none() {
-                return db.discard_workflow(id, module, generation, version);
+            if disk
+                .retry(|| current_workflow_module(db, &module, generation, version))
+                .await?
+                .is_none()
+            {
+                return disk
+                    .retry(|| db.discard_workflow(id.clone(), module.clone(), generation, version))
+                    .await;
             }
-            writeln!(out, "[dialog {id}] {body}")?;
+            if let Some(label) = button_label {
+                let button = serde_json::json!({"label": label, "prompt": body});
+                writeln!(out, "[button {id}] {button}")?;
+            } else {
+                writeln!(out, "[dialog {id}] {body}")?;
+            }
             out.flush()?;
-            db.workflow_sent(id)?;
+            disk.retry(|| db.workflow_sent(id.clone())).await?;
         }
         Wake::Resume {
             id,
@@ -214,8 +239,13 @@ pub(super) async fn wake(
             kind,
             body,
         } => {
-            let Some(call) = current_workflow_module(db, &module, generation, version)? else {
-                return db.discard_workflow(id, module, generation, version);
+            let Some(call) = disk
+                .retry(|| current_workflow_module(db, &module, generation, version))
+                .await?
+            else {
+                return disk
+                    .retry(|| db.discard_workflow(id.clone(), module.clone(), generation, version))
+                    .await;
             };
             let mut host =
                 HostInvocation::new(db, operations, history, &call, Some((kind, &id, &body)));
@@ -225,7 +255,8 @@ pub(super) async fn wake(
             {
                 Ok((reply, record)) => {
                     let draft = host.take_draft();
-                    let committed = complete(db, None, call, record, Some(id.clone()), draft);
+                    let committed =
+                        complete(db, disk, None, call, record, Some(id.clone()), draft).await;
                     let accepted = matches!(committed, Ok(true));
                     host.finish(accepted).await;
                     if committed? && !reply.is_empty() {
@@ -235,8 +266,13 @@ pub(super) async fn wake(
                 }
                 Err(error) => {
                     host.finish(false).await;
-                    db.complete_module_step(None, call, None, Some(id), None)?;
+                    let call = Arc::new(call);
+                    disk.retry(|| {
+                        db.complete_module_step(None, call.clone(), None, Some(id.clone()), None)
+                    })
+                    .await?;
                     eprintln!("Module workflow failed: {error}");
+                    let _ = db.log_web_error("module_workflow");
                 }
             }
         }
@@ -245,8 +281,9 @@ pub(super) async fn wake(
 }
 
 // A refused draft rolls back the invocation but does not stop the input stream.
-fn complete(
+async fn complete(
     db: &Storage,
+    disk: &RunDisk<'_>,
     position: Option<u64>,
     call: byte::storage::ModuleCall,
     record: Option<String>,
@@ -256,7 +293,19 @@ fn complete(
     let name = call.package().name().to_owned();
     let version = call.package().version();
     let generation = call.generation;
-    match db.complete_module_step(position, call, record, resume.clone(), draft) {
+    let call = Arc::new(call);
+    match disk
+        .retry(|| {
+            db.complete_module_step(
+                position,
+                call.clone(),
+                record.clone(),
+                resume.clone(),
+                draft.clone(),
+            )
+        })
+        .await
+    {
         Ok(()) => Ok(true),
         Err(error)
             if error
@@ -265,10 +314,11 @@ fn complete(
         {
             eprintln!("Module workflow limit reached");
             if let Some(position) = position {
-                db.advance(STDIN, position)?;
+                disk.retry(|| db.advance(STDIN, position)).await?;
             }
             if let Some(id) = resume {
-                db.discard_workflow(id, name, generation, version)?;
+                disk.retry(|| db.discard_workflow(id.clone(), name.clone(), generation, version))
+                    .await?;
             }
             Ok(false)
         }

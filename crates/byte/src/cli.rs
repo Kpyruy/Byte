@@ -7,9 +7,11 @@ use byte_telegram::{auth::ListenMode, fake};
 use std::{
     env,
     ffi::OsString,
+    fs::File,
     io::{self, BufRead, Read, Write},
     path::Path,
     process::ExitCode,
+    time::Duration,
 };
 use tokio::signal::unix::{SignalKind, signal};
 
@@ -137,15 +139,68 @@ fn offline_reply(text: String, event_id: u64) -> Option<String> {
 
 fn run_offline() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let profile = Profile::from_env()?;
-    let _lock = profile.lock()?;
-    let db = profile.open()?;
-    let position = db.cursor(modules::STDIN)?;
+    let lock = profile.lock()?;
+    let disk = RunDisk(&lock);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    db.with_cursor_writer(|writer| {
-        runtime.block_on(process_lines(writer, position, profile.max_line_bytes))
+    runtime.block_on(async {
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        let mut terminate = signal(SignalKind::terminate())?;
+        let work = async {
+            let db = disk.retry(|| profile.open()).await?;
+            let position = disk.retry(|| db.cursor(modules::STDIN)).await?;
+            let result = process_lines(&db, &disk, position, profile.max_line_bytes).await;
+            db.with_cursor_writer(|_| result)
+        };
+        tokio::select! {
+            biased;
+            _ = interrupt.recv() => Ok(()),
+            _ = terminate.recv() => Ok(()),
+            result = work => result,
+        }
     })
+}
+
+struct RunDisk<'a>(&'a File);
+
+impl RunDisk<'_> {
+    async fn retry<T>(&self, mut work: impl FnMut() -> modules::Result<T>) -> modules::Result<T> {
+        let mut delay = Duration::from_millis(250);
+        let mut paused = false;
+        loop {
+            match work() {
+                Err(error) if self.is_full(error.as_ref()) => {
+                    if !paused {
+                        eprintln!("Byte: database full, waiting for space");
+                        paused = true;
+                    }
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(Duration::from_secs(2));
+                }
+                result => {
+                    if paused && result.is_ok() {
+                        eprintln!("Byte: database write path recovered");
+                    }
+                    return result;
+                }
+            }
+        }
+    }
+
+    fn is_full(&self, error: &(dyn std::error::Error + 'static)) -> bool {
+        let Some(code) = error
+            .downcast_ref::<rusqlite::Error>()
+            .and_then(rusqlite::Error::sqlite_error)
+        else {
+            return false;
+        };
+        // SQLite reports WAL-index allocation failures as SHMSIZE, including
+        // ENOSPC. Only treat that code as capacity pressure on a full volume.
+        code.code == rusqlite::ErrorCode::DiskFull
+            || (code.extended_code == rusqlite::ffi::SQLITE_IOERR_SHMSIZE
+                && rustix::fs::fstatvfs(self.0).is_ok_and(|stats| stats.f_bavail == 0))
+    }
 }
 
 fn read_line(input: &mut impl BufRead, limit: usize) -> io::Result<Option<String>> {
@@ -168,11 +223,10 @@ fn strip_line_ending(line: &mut String) {
 
 async fn process_lines(
     writer: &Storage,
+    disk: &RunDisk<'_>,
     mut position: u64,
     limit: usize,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let mut interrupt = signal(SignalKind::interrupt())?;
-    let mut terminate = signal(SignalKind::terminate())?;
     let (tx, mut lines) = tokio::sync::mpsc::channel(1);
     // A partial stdin line can block indefinitely. Only the CLI input thread
     // may outlive shutdown, with no profile lock or database handle.
@@ -190,10 +244,10 @@ async fn process_lines(
     let mut runtime = modules::Runtime::default();
     loop {
         runtime.operations.collect().await;
-        let (wake, delay) = writer.workflow_wake()?;
+        let (wake, delay) = disk.retry(|| writer.workflow_wake()).await?;
         let waking = wake.is_some();
         if let Some(wake) = wake {
-            modules::wake(writer, &mut runtime, &mut out, wake).await?;
+            modules::wake(writer, disk, &mut runtime, &mut out, wake).await?;
         }
         let wake_at = async {
             let delay = delay
@@ -207,15 +261,13 @@ async fn process_lines(
         };
         let next = tokio::select! {
             biased;
-            _ = interrupt.recv() => return Ok(()),
-            _ = terminate.recv() => return Ok(()),
             line = lines.recv() => line.ok_or("input reader stopped")??,
             _ = async { if !waking { wake_at.await } } => continue,
         };
         let Some(mut line) = next else { return Ok(()) };
         strip_line_ending(&mut line);
         position = position.checked_add(1).ok_or("event sequence exhausted")?;
-        let reply = modules::apply(writer, &mut runtime, position, line).await?;
+        let reply = modules::apply(writer, disk, &mut runtime, position, line).await?;
         if let Some(reply) = reply {
             writeln!(out, "{reply}")?;
             out.flush()?;
