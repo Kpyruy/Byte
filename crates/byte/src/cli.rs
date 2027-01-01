@@ -22,6 +22,7 @@ pub(crate) mod modules;
 
 const USAGE: &str = "Usage: byte offline <message>
        byte offline --echo [message]
+       byte module help
        byte init [data-dir]
        byte doctor [--details] [data-dir]
        byte doctor --worker [--details]
@@ -65,6 +66,7 @@ pub fn run() -> ExitCode {
                     println!("{text}");
                 }
             }),
+        (Some("module"), args) => modules::develop::run(args),
         (Some("init"), []) => Profile::from_env().and_then(|p| p.init()),
         (Some("doctor"), []) => doctor::profile(false),
         (Some("doctor"), [flag]) if flag == "--details" => doctor::profile(true),

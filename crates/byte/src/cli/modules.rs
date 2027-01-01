@@ -1,4 +1,5 @@
 use super::RunDisk;
+pub(super) mod develop;
 mod history;
 mod host;
 mod trial_https;
