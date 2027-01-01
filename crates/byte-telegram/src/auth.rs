@@ -3,6 +3,7 @@ mod limits;
 mod login;
 mod saved;
 mod saved_events;
+pub mod web;
 pub use login::{login, relogin};
 pub use saved::{ListenMode, listen, reconcile};
 pub use saved_events::{
@@ -92,16 +93,16 @@ pub fn saved_owner(bytes: &[u8]) -> Result<i64> {
 
 type Updates = tokio::sync::mpsc::Receiver<grammers_client::session::updates::UpdatesLike>;
 
-fn connected<T>(
-    api_id: i32,
-    session: MemorySession,
-    action: impl AsyncFnOnce(&Client, &MemorySession, SenderPoolHandle, Updates) -> Result<T>,
-) -> Result<T> {
-    let runtime = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|_| "cannot start Telegram runtime")?;
-    runtime.block_on(async {
+struct Connection {
+    session: Arc<MemorySession>,
+    client: Client,
+    handle: SenderPoolHandle,
+    updates: Updates,
+    runner: tokio::task::JoinSet<()>,
+}
+
+impl Connection {
+    fn new(api_id: i32, session: MemorySession) -> Self {
         let session = Arc::new(session);
         let pool = SenderPool::with_configuration(
             session.clone(),
@@ -114,21 +115,47 @@ fn connected<T>(
         );
         let handle = pool.handle.thin.clone();
         let client = Client::new(pool.handle);
-        let mut runner = tokio::spawn(pool.runner.run());
-        let result = action(&client, &session, handle, pool.updates).await;
+        let mut runner = tokio::task::JoinSet::new();
+        runner.spawn(pool.runner.run());
+        Self {
+            session,
+            client,
+            handle,
+            updates: pool.updates,
+            runner,
+        }
+    }
+
+    async fn run<T>(
+        self,
+        action: impl AsyncFnOnce(&Client, &MemorySession, SenderPoolHandle, Updates) -> Result<T>,
+    ) -> Result<T> {
+        let Self {
+            session,
+            client,
+            handle,
+            updates,
+            mut runner,
+        } = self;
+        let result = action(&client, &session, handle, updates).await;
         client.disconnect();
-        match timeout(Duration::from_secs(3), &mut runner).await {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) => {
-                return Err("Telegram transport stopped unexpectedly. Check session status");
-            }
-            Err(_) => {
-                runner.abort();
-                let _ = runner.await;
-            }
+        if let Ok(Some(Err(_))) = timeout(Duration::from_secs(3), runner.join_next()).await {
+            return Err("Telegram transport stopped unexpectedly. Check session status");
         }
         result
-    })
+    }
+}
+
+fn connected<T>(
+    api_id: i32,
+    session: MemorySession,
+    action: impl AsyncFnOnce(&Client, &MemorySession, SenderPoolHandle, Updates) -> Result<T>,
+) -> Result<T> {
+    let runtime = Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| "cannot start Telegram runtime")?;
+    runtime.block_on(async { Connection::new(api_id, session).run(action).await })
 }
 
 #[derive(Clone, Copy)]
