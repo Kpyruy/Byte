@@ -1,0 +1,14 @@
+{
+  "name": "byte-web",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite --host 127.0.0.1 --strictPort"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^6.0.0",
+    "vite": "^8.0.0"
+  }
+}
