@@ -26,6 +26,19 @@ impl Origin {
         Self::from_url(&url(value)?)
     }
 
+    pub fn parse_exact(value: &str) -> Result<Self, Error> {
+        let authority = value.strip_prefix("https://").ok_or(Error::Denied)?;
+        let authority = authority.strip_suffix('/').unwrap_or(authority);
+        if authority.ends_with(':')
+            || !authority
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'))
+        {
+            return Err(Error::Denied);
+        }
+        Self::parse(value)
+    }
+
     pub(super) fn from_url(url: &Url) -> Result<Self, Error> {
         let domain = url.domain().ok_or(Error::Denied)?;
         let port = url
@@ -80,15 +93,17 @@ pub(super) fn url(value: &str) -> Result<Url, Error> {
     Ok(url)
 }
 
-pub(super) struct Response {
-    pub(super) peer: Option<SocketAddr>,
-    pub(super) status: u16,
-    pub(super) location: Option<String>,
-    pub(super) encoded: bool,
-    pub(super) body: Vec<u8>,
+pub struct Response {
+    pub peer: Option<SocketAddr>,
+    pub status: u16,
+    pub location: Option<String>,
+    pub encoded: bool,
+    pub body: Vec<u8>,
 }
 
-pub(super) trait Transport {
+// Only trusted host callers may provide a transport.
+#[allow(async_fn_in_trait)]
+pub trait Transport {
     async fn resolve(&self, domain: &str) -> Result<Vec<IpAddr>, Error>;
     async fn get(
         &self,

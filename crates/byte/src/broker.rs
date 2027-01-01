@@ -13,7 +13,7 @@ use std::{
 };
 use tokio::sync::{Semaphore, watch};
 
-pub use https::Origin;
+pub use https::{Origin, Response as HttpsResponse, Transport as HttpsTransport};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Context {
@@ -300,6 +300,18 @@ impl Broker {
         url: &str,
     ) -> Result<HttpsResult, Error> {
         self.fetch(permit, context, https::url(url)?, &https::Network)
+            .await
+    }
+
+    /// Injects a trusted host transport while retaining normal broker policy.
+    pub async fn https_get_with(
+        &self,
+        permit: &Permit,
+        context: &Context,
+        url: &str,
+        transport: &impl HttpsTransport,
+    ) -> Result<HttpsResult, Error> {
+        self.fetch(permit, context, https::url(url)?, transport)
             .await
     }
 
