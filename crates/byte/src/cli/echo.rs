@@ -8,10 +8,8 @@ use std::{
     io::{self, Read, Write},
 };
 
-const EXAMPLE: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../modules/examples/echo/target/wasm32-unknown-unknown/release/byte_example_echo.wasm"
-);
+const EXAMPLE: &str =
+    "modules/examples/echo/target/wasm32-unknown-unknown/release/byte_example_echo.wasm";
 type Failure = Box<dyn Error + Send + Sync>;
 
 fn reply(worker: &mut Worker, message: &str, event_id: u64) -> Result<Option<String>, Failure> {

@@ -7,6 +7,7 @@ use std::{
     collections::BTreeMap,
     env, fs,
     io::{self, Read, Write},
+    os::unix::fs::MetadataExt,
     path::Path,
     process::Stdio,
     sync::atomic::{AtomicU64, Ordering},
@@ -139,10 +140,36 @@ fn manager(program: &str) -> Command {
     command
 }
 
+fn trusted_bwrap(path: &Path) -> bool {
+    // A trusted file can still be replaced through a writable parent directory.
+    path.ancestors().enumerate().all(|(depth, entry)| {
+        fs::symlink_metadata(entry).is_ok_and(|metadata| {
+            metadata.uid() == 0
+                && metadata.mode() & 0o022 == 0
+                && if depth == 0 {
+                    metadata.is_file() && metadata.mode() & 0o111 != 0
+                } else {
+                    metadata.is_dir()
+                }
+        })
+    })
+}
+
 fn service(unit: &str, executable: &Path) -> Result<Command, Failure> {
     if !cfg!(target_arch = "x86_64") {
         return Err("Echo worker requires the Linux x86-64 sandbox layout".into());
     }
+    let lib_dir = if Path::new("/usr/lib/ld-linux-x86-64.so.2").is_file() {
+        "/usr/lib"
+    } else {
+        "/usr/lib/x86_64-linux-gnu"
+    };
+    const LOCAL_BWRAP: &str = "/usr/local/libexec/byte/bwrap";
+    let bwrap = if trusted_bwrap(Path::new(LOCAL_BWRAP)) {
+        LOCAL_BWRAP
+    } else {
+        "/usr/bin/bwrap"
+    };
     let mut command = manager("/usr/bin/systemd-run");
     command.args([
         "--user",
@@ -175,7 +202,7 @@ fn service(unit: &str, executable: &Path) -> Result<Command, Failure> {
         "-p",
         "KillMode=control-group",
         "--",
-        "/usr/bin/bwrap",
+        bwrap,
         "--unshare-user",
         "--unshare-pid",
         "--unshare-net",
@@ -198,13 +225,13 @@ fn service(unit: &str, executable: &Path) -> Result<Command, Failure> {
     ]);
     command.arg(executable).arg("/byte");
     for library in ["libc.so.6", "libm.so.6", "libgcc_s.so.1"] {
-        let path = format!("/usr/lib/{library}");
+        let path = format!("{lib_dir}/{library}");
         command.args(["--ro-bind", &path, &path]);
     }
     // This binary also links the host's package verifier. Mount only its runtime libraries.
     let openssl_major = openssl::version::number() >> 28;
     for library in ["libssl", "libcrypto"] {
-        let path = format!("/usr/lib/{library}.so.{openssl_major}");
+        let path = format!("{lib_dir}/{library}.so.{openssl_major}");
         command.args(["--ro-bind", &path, &path]);
     }
     for library in [
@@ -214,12 +241,12 @@ fn service(unit: &str, executable: &Path) -> Result<Command, Failure> {
         "libbrotlidec.so.1",
         "libbrotlicommon.so.1",
     ] {
-        let path = format!("/usr/lib/{library}");
+        let path = format!("{lib_dir}/{library}");
         command.args(["--ro-bind-try", &path, &path]);
     }
     command.args([
         "--ro-bind",
-        "/usr/lib/ld-linux-x86-64.so.2",
+        &format!("{lib_dir}/ld-linux-x86-64.so.2"),
         "/lib64/ld-linux-x86-64.so.2",
         "--remount-ro",
         "/",
@@ -368,8 +395,12 @@ async fn module_request(
     let mut request = vec![mode, name.len() as u8];
     request.extend_from_slice(name);
     request.extend_from_slice(frame);
+    #[cfg(not(test))]
+    let executable = env::current_exe()?;
+    #[cfg(test)]
+    let executable = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/byte");
     exchange_inner(
-        &env::current_exe()?,
+        &executable,
         package.wasm(),
         &request,
         host.filter(|_| advanced),
