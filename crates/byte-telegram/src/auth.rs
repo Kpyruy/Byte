@@ -1,4 +1,5 @@
 //! Interactive user authorization. Only the home DC is needed to resume login.
+pub mod helper;
 mod limits;
 mod login;
 mod saved;
