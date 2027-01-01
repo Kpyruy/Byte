@@ -177,6 +177,22 @@ impl<'a> Context<'a> {
         self.schedule(wire::DIALOG, millis, prompt)
     }
 
+    /// Shows a one-use button in the local workflow host. A press produces a
+    /// Response event with the button label as its body.
+    pub fn button(&mut self, millis: u32, prompt: &str, label: &str) -> Result<()> {
+        if label.is_empty() || prompt.is_empty() {
+            return Err(Error(wire::INVALID));
+        }
+        if label.len() > wire::MAX_BUTTON_LABEL || prompt.len() > byte_protocol::abi::MAX_TEXT {
+            return Err(Error(wire::LIMIT));
+        }
+        let mut fields = millis.to_le_bytes().to_vec();
+        fields.push(label.len() as u8);
+        fields.extend(label.as_bytes());
+        fields.extend(prompt.as_bytes());
+        self.call(wire::BUTTON, &fields).map(drop)
+    }
+
     pub fn event(&mut self) -> Result<Option<WorkflowEvent>> {
         let data = match self.call(wire::EVENT, &[]) {
             Ok(data) => data,
@@ -216,6 +232,30 @@ impl<'a> Context<'a> {
         let mut fields = layer.to_le_bytes().to_vec();
         fields.extend(object);
         messages(&self.call(wire::TL, &fields)?)
+    }
+
+    /// One GET to a host-approved HTTPS origin. Available only in an explicitly
+    /// authorized trial. The result is a complete body of at most 4,095 bytes.
+    pub fn https_get(&mut self, url: &str) -> Result<Vec<u8>> {
+        let body = self.call(wire::HTTPS_GET, url.as_bytes())?;
+        if body.len() > wire::MAX_HTTPS_RESULT {
+            return Err(Error(wire::LIMIT));
+        }
+        Ok(body)
+    }
+
+    /// Opens one synthetic media item for this invocation. Requires media.read.
+    pub fn open_media(&mut self, id: i32) -> Result<()> {
+        self.call(wire::MEDIA_OPEN, &id.to_le_bytes()).map(drop)
+    }
+
+    /// Pulls at most 256 bytes. None marks EOF and consumes no further data.
+    pub fn next_media_chunk(&mut self) -> Result<Option<Vec<u8>>> {
+        let bytes = self.call(wire::MEDIA_NEXT, &[])?;
+        if bytes.len() > wire::MEDIA_READ_CHUNK {
+            return Err(Error(wire::FAILED));
+        }
+        Ok((!bytes.is_empty()).then_some(bytes))
     }
 
     pub fn copy_media(&mut self, id: i32) -> Result<i32> {
@@ -262,6 +302,53 @@ fn messages(mut bytes: &[u8]) -> Result<Vec<HistoryMessage>> {
     Ok(messages)
 }
 
+/// Reply and proposed record replacement from a native invocation.
+pub struct MockOutput {
+    pub reply: String,
+    /// An empty value leaves the caller's record unchanged.
+    pub record: String,
+}
+
+/// Runs an ABI v3 handler in native Rust. Host calls return permission denied.
+pub struct MockCtx;
+
+impl MockCtx {
+    pub fn run(
+        args: &str,
+        record: &str,
+        handler: impl FnOnce(&mut Context<'_>) -> Result<()>,
+    ) -> Result<MockOutput> {
+        run_handler(args, record, handler, &mut |_| vec![wire::DENIED])
+    }
+}
+
+fn run_handler(
+    args: &str,
+    record: &str,
+    handler: impl FnOnce(&mut Context<'_>) -> Result<()>,
+    exchange: &mut Exchange<'_>,
+) -> Result<MockOutput> {
+    let fits = |text: &str| text.len() <= byte_protocol::abi::MAX_TEXT;
+    if !fits(args) || !fits(record) {
+        return Err(Error(wire::LIMIT));
+    }
+    let mut context = Context {
+        args,
+        record,
+        exchange,
+        reply: String::new(),
+        replacement: String::new(),
+    };
+    handler(&mut context)?;
+    if !fits(&context.reply) || !fits(&context.replacement) {
+        return Err(Error(wire::LIMIT));
+    }
+    Ok(MockOutput {
+        reply: context.reply,
+        record: context.replacement,
+    })
+}
+
 /// Runs a handler against a native exchange or the worker import.
 #[doc(hidden)]
 pub fn invoke(
@@ -273,17 +360,10 @@ pub fn invoke(
     let Some((args, record)) = buffer.get(..size as usize).and_then(module_abi::decode) else {
         return byte_protocol::abi::INVALID_FRAME;
     };
-    let mut context = Context {
-        args,
-        record,
-        exchange: &mut exchange,
-        reply: String::new(),
-        replacement: String::new(),
-    };
-    if handler(&mut context).is_err() {
+    let Ok(output) = run_handler(args, record, handler, &mut exchange) else {
         return byte_protocol::abi::HANDLER_ERROR;
-    }
-    let Some(reply) = module_abi::encode(&context.reply, &context.replacement) else {
+    };
+    let Some(reply) = module_abi::encode(&output.reply, &output.record) else {
         return byte_protocol::abi::HANDLER_ERROR;
     };
     buffer[..reply.len()].copy_from_slice(&reply);

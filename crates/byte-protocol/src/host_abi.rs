@@ -9,6 +9,8 @@ pub const RIGHT_WORKFLOW: u8 = 8;
 pub const RIGHT_HISTORY: u8 = 16;
 pub const RIGHT_TL: u8 = 32;
 pub const RIGHT_COPY: u8 = 64;
+pub const RIGHT_MEDIA_READ: u8 = 128;
+pub const MEDIA_READ_CHUNK: usize = 256;
 
 pub const START_TIMER: u8 = 1;
 pub const WAIT: u8 = 2;
@@ -22,6 +24,12 @@ pub const HISTORY: u8 = 9;
 pub const TL: u8 = 10;
 pub const COPY: u8 = 11;
 pub const DOWNLOAD: u8 = 12;
+pub const MEDIA_OPEN: u8 = 13;
+pub const MEDIA_NEXT: u8 = 14;
+pub const HTTPS_GET: u8 = 15;
+pub const BUTTON: u8 = 16;
+pub const MAX_HTTPS_RESULT: usize = MAX_EXCHANGE - 1;
+pub const MAX_BUTTON_LABEL: usize = 64;
 
 pub const OK: u8 = 0;
 pub const DENIED: u8 = 1;
