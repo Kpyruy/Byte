@@ -27,7 +27,7 @@ const USAGE: &str = "Usage: byte offline <message>
        byte acl <allow | deny> <private-user-id>
        byte run
        byte ping-once | listen
-       byte login [--preview | --qr] | status | logout
+       byte login [--preview | --web | --qr] | status | logout
        byte backup <data-dir> <backup-dir>
        byte restore <backup-dir> <data-dir>";
 
@@ -64,6 +64,7 @@ pub fn run() -> ExitCode {
         (Some("doctor"), []) => Profile::from_env()
             .and_then(|p| p.open())
             .map(|_| println!("ok")),
+        (Some("login"), [flag]) if flag == "--web" => crate::web::run_auth(),
         (Some("login"), [flag]) if flag == "--qr" => login::telegram_qr(),
         (Some("login"), [flag]) if flag == "--preview" => {
             login::preview();

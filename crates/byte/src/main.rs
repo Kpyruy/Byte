@@ -1,4 +1,5 @@
 mod cli;
+mod web;
 mod worker;
 
 fn main() -> std::process::ExitCode {
