@@ -1,3 +1,4 @@
+mod manager;
 mod wasm;
 
 use crate::cli::modules::HostInvocation;
@@ -10,13 +11,11 @@ use std::{
     os::unix::fs::MetadataExt,
     path::Path,
     process::Stdio,
-    sync::atomic::{AtomicU64, Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    process::Command,
-    time::timeout,
+    process::{Child, ChildStdout, Command},
 };
 
 const MAX_REQUEST: usize = 2 + module_abi::MAX_NAME + module_abi::BUFFER_SIZE;
@@ -272,27 +271,57 @@ fn service(unit: &str, executable: &Path) -> Result<Command, Failure> {
     Ok(command)
 }
 
-async fn check_cgroup(unit: &str) -> Result<(), Failure> {
-    let cgroup = manager("/usr/bin/systemctl")
-        .args(["--user", "show", "--property=ControlGroup", "--value", unit])
-        .stderr(Stdio::null())
-        .output()
-        .await?;
-    let path = std::str::from_utf8(&cgroup.stdout)?.trim();
-    if !cgroup.status.success() || !path.starts_with("/user.slice/") || !path.ends_with(unit) {
-        return Err("Echo worker cgroup unavailable".into());
-    }
-    let dir = Path::new(CGROUP_ROOT).join(path.trim_start_matches('/'));
-    for (file, value) in [
-        ("memory.max", "67108864"),
-        ("memory.swap.max", "0"),
-        ("pids.max", "8"),
-    ] {
-        if !fs::read_to_string(dir.join(file)).is_ok_and(|text| text.trim() == value) {
-            return Err("Echo worker cgroup limits unavailable".into());
-        }
+async fn check_cgroup(unit: &str, deadline: Instant) -> Result<(), Failure> {
+    manager::check(unit, deadline).await
+}
+
+fn within_deadline(deadline: Instant) -> Result<(), Failure> {
+    if Instant::now() >= deadline {
+        return Err("Worker timed out".into());
     }
     Ok(())
+}
+
+async fn finish_reply(
+    child: &mut Child,
+    output: ChildStdout,
+    mut reply: Vec<u8>,
+) -> Result<Vec<u8>, Failure> {
+    output
+        .take((MAX_RESPONSE + 1 - reply.len()) as u64)
+        .read_to_end(&mut reply)
+        .await?;
+    if reply.len() > MAX_RESPONSE || !child.wait().await?.success() {
+        return Err("Worker failed or exceeded its IPC limit".into());
+    }
+    Ok(reply)
+}
+
+async fn stop_worker(unit: &str, child: &mut Child) {
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+    let _ = child.start_kill();
+    let stop = manager("/usr/bin/systemctl")
+        .args(["--user", "stop", unit])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    let stop_and_reap = async {
+        if let Ok(mut stop) = stop {
+            let stop_deadline = deadline - Duration::from_millis(100);
+            if tokio::time::timeout_at(stop_deadline, stop.wait())
+                .await
+                .is_err()
+            {
+                let _ = stop.start_kill();
+                let _ = tokio::time::timeout_at(deadline, stop.wait()).await;
+            }
+        }
+    };
+    // Tokio retains any killed child still awaiting kernel exit in its Unix orphan reaper.
+    let _ = tokio::join!(
+        tokio::time::timeout_at(deadline, child.wait()),
+        stop_and_reap
+    );
 }
 
 fn exchange(executable: &Path, wasm: &[u8], frame: &[u8]) -> Result<Vec<u8>, Failure> {
@@ -308,22 +337,30 @@ async fn exchange_inner(
     frame: &[u8],
     mut host: Option<&mut HostInvocation<'_>>,
 ) -> Result<Vec<u8>, Failure> {
-    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-    let id = SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let unit = format!("byte-worker-{}-{id}.service", std::process::id());
+    let deadline = Instant::now() + TIMEOUT;
+    let mut nonce = [0; 8];
+    openssl::rand::rand_bytes(&mut nonce)?;
+    let id = u64::from_ne_bytes(nonce);
+    let unit = format!("byte-worker-{}-{id:016x}.service", std::process::id());
     let mut command = service(&unit, executable)?;
+    within_deadline(deadline)?;
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
-    let result = timeout(TIMEOUT, async {
+    let result = tokio::time::timeout_at(deadline.into(), async {
+        within_deadline(deadline)?;
         let mut input = child.stdin.take().ok_or("Worker input unavailable")?;
         let mut output = child.stdout.take().ok_or("Worker output unavailable")?;
         if output.read_u8().await.ok() != Some(READY) {
             return Err("Byte worker sandbox unavailable or terminated".into());
         }
-        check_cgroup(&unit).await?;
+        check_cgroup(&unit, deadline).await?;
+        if child.try_wait()?.is_some() {
+            return Err("Worker terminated before receiving input".into());
+        }
+        within_deadline(deadline)?;
         input.write_u32(wasm.len() as u32).await?;
         input.write_u16(frame.len() as u16).await?;
         input.write_all(wasm).await?;
@@ -357,29 +394,14 @@ async fn exchange_inner(
             }
         }
         drop(input);
-        output
-            .take((MAX_RESPONSE + 1) as u64)
-            .read_to_end(&mut reply)
-            .await?;
-        if reply.len() > MAX_RESPONSE || !child.wait().await?.success() {
-            return Err("Worker failed or exceeded its IPC limit".into());
-        }
+        let reply = finish_reply(&mut child, output, reply).await?;
+        within_deadline(deadline)?;
         Ok(reply)
     })
     .await
     .unwrap_or_else(|_| Err("Worker timed out".into()));
     if result.is_err() {
-        let _ = timeout(
-            Duration::from_millis(500),
-            manager("/usr/bin/systemctl")
-                .args(["--user", "stop", &unit])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status(),
-        )
-        .await;
-        // The transient service has its own wall clock limit even if the host dies.
-        let _ = child.kill().await;
+        stop_worker(&unit, &mut child).await;
     }
     result
 }
