@@ -72,6 +72,15 @@ impl std::fmt::Display for CredentialRejected {
 }
 impl std::error::Error for CredentialRejected {}
 
+#[derive(Debug)]
+struct FloodWait(u32);
+impl std::fmt::Display for FloodWait {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(out, "helper paused for {} seconds", self.0)
+    }
+}
+impl std::error::Error for FloodWait {}
+
 struct Bot {
     client: Client,
     credential: Zeroizing<String>,
@@ -124,7 +133,8 @@ impl Bot {
         ) {
             return Err(CredentialRejected.into());
         }
-        if !response.status().is_success() {
+        let status = response.status();
+        if !status.is_success() && status != reqwest::StatusCode::TOO_MANY_REQUESTS {
             return Err("helper request rejected".into());
         }
         let mut data = Vec::new();
@@ -137,6 +147,15 @@ impl Bot {
                 return Err("helper response too large".into());
             }
             data.extend(chunk);
+        }
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            let seconds = serde_json::from_slice::<Value>(&data)
+                .ok()
+                .and_then(|body| body["parameters"]["retry_after"].as_u64())
+                .and_then(|seconds| u32::try_from(seconds).ok())
+                .filter(|seconds| *seconds > 0)
+                .unwrap_or(60);
+            return Err(FloodWait(seconds).into());
         }
         #[derive(Deserialize)]
         struct Answer<T> {
@@ -198,6 +217,19 @@ struct Update {
 }
 
 async fn process(bot: &Bot, db: &Storage, owner: WebOwner, update: Update) -> Result<()> {
+    if let Some(callback) = &update.callback_query
+        && module_callback(
+            db,
+            bot.id,
+            owner,
+            update.update_id,
+            callback,
+            async |method, body| bot.call::<Value>(method, body).await.map(drop),
+        )
+        .await?
+    {
+        return Ok(());
+    }
     // Claim before any effect. An uncertain reply is deliberately skipped on restart.
     if !db.web_owner_current(owner)? || !db.helper_advance(bot.id, update.update_id)? {
         return Ok(());
@@ -231,6 +263,40 @@ async fn process(bot: &Bot, db: &Storage, owner: WebOwner, update: Update) -> Re
     Ok(())
 }
 
+async fn module_callback(
+    db: &Storage,
+    bot: i64,
+    owner: WebOwner,
+    update: i64,
+    callback: &Callback,
+    mut send: impl AsyncFnMut(&'static str, Value) -> Result<()>,
+) -> Result<bool> {
+    if callback.from.id == owner.id
+        && let Some(message) = &callback.message
+        && message.is_private_bot_message(bot, owner.id)
+        && let Some(token) = callback
+            .data
+            .as_ref()
+            .filter(|token| token.len() == 32 && token.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        && (1..=128).contains(&callback.id.len())
+        && db.press_live_button(owner, bot, token.clone(), message.message_id, update)?
+    {
+        send(
+            "answerCallbackQuery",
+            json!({"callback_query_id": callback.id}),
+        )
+        .await?;
+        send(
+            "editMessageReplyMarkup",
+            json!({"chat_id": owner.id,
+            "message_id": message.message_id, "reply_markup": {"inline_keyboard": []}}),
+        )
+        .await?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 async fn status_callback(
     db: &Storage,
     bot: i64,
@@ -253,7 +319,7 @@ async fn status_callback(
         .await;
         if alert
             .as_ref()
-            .is_err_and(|error| error.is::<CredentialRejected>())
+            .is_err_and(|error| error.is::<CredentialRejected>() || error.is::<FloodWait>())
         {
             return alert;
         }
@@ -266,6 +332,29 @@ async fn status_callback(
         edit.and(alert)?;
     }
     Ok(())
+}
+
+async fn send_module_button(bot: &Bot, db: &Storage, owner: WebOwner) -> Result<bool> {
+    let Some(button) = db.claim_live_button(owner, bot.id)? else {
+        return Ok(false);
+    };
+    let result = bot.call::<StatusMessage>("sendMessage", json!({
+        "chat_id": owner.id, "text": button.prompt,
+        "reply_markup": {"inline_keyboard": [[{"text": button.label, "callback_data": button.token}]]}
+    })).await;
+    match result {
+        Ok(message) if message.is_private_bot_message(bot.id, owner.id) => {
+            db.live_button_result(owner, bot.id, button.token, Some(message.message_id), None)?
+        }
+        Err(error) if error.is::<CredentialRejected>() => return Err(error),
+        Err(error) if error.is::<FloodWait>() => {
+            let seconds = error.downcast_ref::<FloodWait>().unwrap().0;
+            db.live_wait(true, bot.id, seconds)?;
+            db.live_button_result(owner, bot.id, button.token, None, Some(seconds))?;
+        }
+        _ => db.log_web_error("helper_delivery")?,
+    }
+    Ok(true)
 }
 
 pub(crate) fn run() -> Result<()> {
@@ -282,18 +371,38 @@ pub(crate) fn run() -> Result<()> {
                     if !db.web_owner_current(owner)? {
                         return Err("helper owner session changed".into());
                     }
+                    let wait = db.live_wait_remaining(true, bot.id)?;
+                    if wait > 0 {
+                        tokio::time::sleep(Duration::from_millis(wait.min(60_000))).await;
+                        continue;
+                    }
+                    if send_module_button(&bot, &db, owner).await? {
+                        continue;
+                    }
                     let offset = db.helper_offset(bot.id)?;
                     let result = bot
                         .call::<Vec<Update>>(
                             "getUpdates",
                             json!({
-                                "offset": offset, "limit": 16, "timeout": 20,
+                                "offset": offset, "limit": 16, "timeout": 2,
                                 "allowed_updates": ["message","callback_query"],
                             }),
                         )
                         .await;
+                    if let Err(error) = &result
+                        && let Some(wait) = error.downcast_ref::<FloodWait>()
+                    {
+                        db.live_wait(true, bot.id, wait.0)?;
+                        continue;
+                    }
                     if !apply_poll(&db, result, async |update| {
-                        process(&bot, &db, owner, update).await
+                        let result = process(&bot, &db, owner, update).await;
+                        if let Err(error) = &result
+                            && let Some(wait) = error.downcast_ref::<FloodWait>()
+                        {
+                            db.live_wait(true, bot.id, wait.0)?;
+                        }
+                        result
                     })
                     .await?
                     {
@@ -330,6 +439,9 @@ async fn apply_poll(
         if let Err(error) = process(update).await {
             if error.is::<CredentialRejected>() {
                 return Err(error);
+            }
+            if error.is::<FloodWait>() {
+                return Ok(false);
             }
             db.log_web_error("helper_delivery")?;
         }
