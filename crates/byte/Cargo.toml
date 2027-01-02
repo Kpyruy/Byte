@@ -12,7 +12,7 @@ rusqlite = { version = "0.40.2", default-features = false, features = ["backup",
 tempfile = { version = "3", default-features = false }
 chacha20poly1305 = "0.10.1"
 zeroize = "1"
-rustix = { version = "1", features = ["fs", "process", "thread"] }
+rustix = { version = "1", features = ["fs", "process", "thread", "net"] }
 rpassword = "7"
 libc = "0.2"
 openssl = "0.10"
