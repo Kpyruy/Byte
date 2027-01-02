@@ -42,6 +42,17 @@ struct Live<'a> {
 }
 
 impl<'a> HostInvocation<'a> {
+    pub(crate) fn cache_generation(&self) -> (i64, u8) {
+        (
+            self.owner.generation,
+            self.live.as_ref().map_or(0, |live| live.rights),
+        )
+    }
+
+    pub(crate) fn cache_owner(&self) -> Option<WebOwner> {
+        self.live.as_ref().map(|live| live.session)
+    }
+
     pub(super) fn new(
         db: &'a Storage,
         operations: &'a mut Operations,

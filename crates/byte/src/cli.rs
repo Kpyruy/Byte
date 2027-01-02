@@ -101,6 +101,12 @@ pub fn run() -> ExitCode {
         (Some("run"), []) => run_offline(),
         (Some("init"), [dir]) => Storage::init(Path::new(dir)),
         (Some("worker"), []) if crate::worker::check_process().is_ok() => crate::worker::serve(),
+        (Some("worker-supervisor"), []) => crate::worker::serve_supervisor(),
+        (Some("worker-template"), [name, abi]) => match (name.to_str(), abi.to_str()) {
+            (Some(name), Some(abi)) => crate::worker::serve_template(name, abi),
+            _ => Err("Invalid worker template parameters".into()),
+        },
+
         (Some("doctor"), [flag]) if flag == "--worker" => doctor::worker(false),
         (Some("doctor"), [worker, flag]) if worker == "--worker" && flag == "--details" => {
             doctor::worker(true)

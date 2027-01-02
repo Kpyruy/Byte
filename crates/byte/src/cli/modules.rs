@@ -111,6 +111,7 @@ pub(super) async fn apply(
         return match control(db, command).await {
             Ok(reply) => {
                 disk.retry(|| host::invalidate(db, operations)).await?;
+                workers.invalidate(command).await;
                 Ok(Some(reply))
             }
             Err(error) => {

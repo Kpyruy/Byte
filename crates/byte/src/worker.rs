@@ -1,12 +1,19 @@
 mod manager;
+mod sandbox;
+mod session;
+mod supervisor;
+mod template;
 mod wasm;
+mod wire;
 
 use crate::cli::modules::HostInvocation;
 use byte::modules::{MAX_ARTIFACT, MAX_BINDINGS, Package, valid_name};
 use byte_protocol::{abi, host_abi, module_abi};
 use std::{
     collections::BTreeMap,
-    env, fs,
+    env,
+    ffi::{OsStr, OsString},
+    fs,
     io::{self, Read, Write},
     os::unix::fs::MetadataExt,
     path::Path,
@@ -73,7 +80,12 @@ struct ModuleAttempt {
 }
 
 #[derive(Default)]
-pub(crate) struct ModuleWorkers(BTreeMap<String, ModuleAttempt>);
+pub(crate) struct ModuleWorkers {
+    attempts: BTreeMap<String, ModuleAttempt>,
+    cache: Option<session::Session>,
+    cache_unavailable: bool,
+    owner: Option<byte::storage::web::WebOwner>,
+}
 
 impl ModuleWorkers {
     pub(crate) async fn invoke(
@@ -85,25 +97,82 @@ impl ModuleWorkers {
     ) -> Result<(String, Option<String>), Failure> {
         let frame = module_abi::encode(args, record).ok_or("module input exceeds field size")?;
         let name = package.name();
-        if self.0.len() >= MAX_BINDINGS && !self.0.contains_key(name) {
+        let owner = host.cache_owner();
+        if self.owner != owner {
+            self.owner = owner;
+            self.attempts.clear();
+            if let Some(cache) = self.cache.take() {
+                cache.stop().await;
+            }
+        }
+        if self.attempts.len() >= MAX_BINDINGS && !self.attempts.contains_key(name) {
             return Err("module binding limit reached".into());
         }
         let digest = package.fingerprint();
-        let initial = || ModuleAttempt {
-            digest,
-            failures: FailureStreak::default(),
-        };
-        let attempt = self.0.entry(name.into()).or_insert_with(initial);
+        let attempt = self
+            .attempts
+            .entry(name.into())
+            .or_insert_with(|| ModuleAttempt {
+                digest,
+                failures: FailureStreak::default(),
+            });
         if attempt.digest != digest {
-            *attempt = initial();
+            *attempt = ModuleAttempt {
+                digest,
+                failures: FailureStreak::default(),
+            };
         }
         if attempt.failures.quarantined() {
             return Err(format!("module {name} is quarantined for this host process").into());
         }
-        attempt
-            .failures
-            .observe(invoke_module(package, &frame, host).await)
+        let cache_key = invocation_key(digest, host.cache_generation());
+        attempt.failures.observe(
+            invoke_module(
+                package,
+                &frame,
+                host,
+                cache_key,
+                &mut self.cache,
+                &mut self.cache_unavailable,
+            )
+            .await,
+        )
     }
+
+    pub(crate) async fn invalidate(&mut self, command: &str) {
+        let mut parts = command.split_ascii_whitespace();
+        let name = match (parts.next(), parts.next()) {
+            (Some("revoke"), Some(_)) => None,
+            (
+                Some("activate" | "rollback" | "disable" | "enable" | "remove" | "purge"),
+                Some(name),
+            ) => Some(name),
+            _ => return,
+        };
+        let Some(cache) = self.cache.as_mut() else {
+            return;
+        };
+        let result = tokio::time::timeout(Duration::from_secs(1), cache.invalidate(name)).await;
+        if !matches!(result, Ok(Ok(()))) {
+            self.cache.take().expect("cache was present").stop().await;
+        }
+    }
+}
+
+fn invocation_key(digest: [u8; 32], (generation, rights): (i64, u8)) -> [u8; 32] {
+    let mut identity = [0; 41];
+    identity[..32].copy_from_slice(&digest);
+    identity[32..40].copy_from_slice(&generation.to_le_bytes());
+    identity[40] = rights;
+    openssl::sha::sha256(&identity)
+}
+
+pub(crate) fn serve_supervisor() -> Result<(), Failure> {
+    supervisor::run()
+}
+
+pub(crate) fn serve_template(name: &str, abi: &str) -> Result<(), Failure> {
+    template::run(name, abi)
 }
 
 fn decode_reply(output: &[u8]) -> Result<Option<String>, Failure> {
@@ -154,21 +223,88 @@ fn trusted_bwrap(path: &Path) -> bool {
     })
 }
 
-fn service(unit: &str, executable: &Path) -> Result<Command, Failure> {
+fn sandbox_program() -> &'static str {
+    const LOCAL_BWRAP: &str = "/usr/local/libexec/byte/bwrap";
+    if trusted_bwrap(Path::new(LOCAL_BWRAP)) {
+        LOCAL_BWRAP
+    } else {
+        "/usr/bin/bwrap"
+    }
+}
+
+fn sandbox_command(
+    bind: &str,
+    executable: impl AsRef<OsStr>,
+    worker_args: &[&str],
+) -> Result<(&'static str, Vec<OsString>), Failure> {
     if !cfg!(target_arch = "x86_64") {
-        return Err("Echo worker requires the Linux x86-64 sandbox layout".into());
+        return Err("Byte worker requires the Linux x86-64 sandbox layout".into());
     }
     let lib_dir = if Path::new("/usr/lib/ld-linux-x86-64.so.2").is_file() {
         "/usr/lib"
     } else {
         "/usr/lib/x86_64-linux-gnu"
     };
-    const LOCAL_BWRAP: &str = "/usr/local/libexec/byte/bwrap";
-    let bwrap = if trusted_bwrap(Path::new(LOCAL_BWRAP)) {
-        LOCAL_BWRAP
-    } else {
-        "/usr/bin/bwrap"
-    };
+    let mut args: Vec<OsString> = [
+        "--unshare-user",
+        "--unshare-pid",
+        "--unshare-net",
+        "--unshare-ipc",
+        "--unshare-uts",
+        "--unshare-cgroup",
+        "--disable-userns",
+        "--uid",
+        "65534",
+        "--gid",
+        "65534",
+        "--cap-drop",
+        "ALL",
+        "--new-session",
+        "--die-with-parent",
+        "--clearenv",
+        "--chdir",
+        "/",
+        bind,
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .collect();
+    args.push(executable.as_ref().to_owned());
+    args.push("/byte".into());
+    for library in ["libc.so.6", "libm.so.6", "libgcc_s.so.1"] {
+        let path = format!("{lib_dir}/{library}");
+        args.extend(["--ro-bind".into(), OsString::from(&path), path.into()]);
+    }
+    let openssl_major = openssl::version::number() >> 28;
+    for library in ["libssl", "libcrypto"] {
+        let path = format!("{lib_dir}/{library}.so.{openssl_major}");
+        args.extend(["--ro-bind".into(), OsString::from(&path), path.into()]);
+    }
+    for library in [
+        "libz.so.1",
+        "libzstd.so.1",
+        "libbrotlienc.so.1",
+        "libbrotlidec.so.1",
+        "libbrotlicommon.so.1",
+    ] {
+        let path = format!("{lib_dir}/{library}");
+        args.extend(["--ro-bind-try".into(), OsString::from(&path), path.into()]);
+    }
+    args.extend([
+        "--ro-bind".into(),
+        format!("{lib_dir}/ld-linux-x86-64.so.2").into(),
+        "/lib64/ld-linux-x86-64.so.2".into(),
+        "--remount-ro".into(),
+        "/".into(),
+        "--".into(),
+        "/byte".into(),
+    ]);
+    args.extend(worker_args.iter().map(OsString::from));
+    Ok((sandbox_program(), args))
+}
+
+fn service(unit: &str, executable: &Path) -> Result<Command, Failure> {
+    let (bwrap, sandbox) = sandbox_command("--ro-bind", executable, &["worker"])?;
     let mut command = manager("/usr/bin/systemd-run");
     command.args([
         "--user",
@@ -202,57 +338,8 @@ fn service(unit: &str, executable: &Path) -> Result<Command, Failure> {
         "KillMode=control-group",
         "--",
         bwrap,
-        "--unshare-user",
-        "--unshare-pid",
-        "--unshare-net",
-        "--unshare-ipc",
-        "--unshare-uts",
-        "--unshare-cgroup",
-        "--disable-userns",
-        "--uid",
-        "65534",
-        "--gid",
-        "65534",
-        "--cap-drop",
-        "ALL",
-        "--new-session",
-        "--die-with-parent",
-        "--clearenv",
-        "--chdir",
-        "/",
-        "--ro-bind",
     ]);
-    command.arg(executable).arg("/byte");
-    for library in ["libc.so.6", "libm.so.6", "libgcc_s.so.1"] {
-        let path = format!("{lib_dir}/{library}");
-        command.args(["--ro-bind", &path, &path]);
-    }
-    // This binary also links the host's package verifier. Mount only its runtime libraries.
-    let openssl_major = openssl::version::number() >> 28;
-    for library in ["libssl", "libcrypto"] {
-        let path = format!("{lib_dir}/{library}.so.{openssl_major}");
-        command.args(["--ro-bind", &path, &path]);
-    }
-    for library in [
-        "libz.so.1",
-        "libzstd.so.1",
-        "libbrotlienc.so.1",
-        "libbrotlidec.so.1",
-        "libbrotlicommon.so.1",
-    ] {
-        let path = format!("{lib_dir}/{library}");
-        command.args(["--ro-bind-try", &path, &path]);
-    }
-    command.args([
-        "--ro-bind",
-        &format!("{lib_dir}/ld-linux-x86-64.so.2"),
-        "/lib64/ld-linux-x86-64.so.2",
-        "--remount-ro",
-        "/",
-        "--",
-        "/byte",
-        "worker",
-    ]);
+    command.args(sandbox);
     // SAFETY: close_range only marks inherited descriptors close-on-exec.
     unsafe {
         command.pre_exec(|| {
@@ -280,21 +367,6 @@ fn within_deadline(deadline: Instant) -> Result<(), Failure> {
         return Err("Worker timed out".into());
     }
     Ok(())
-}
-
-async fn finish_reply(
-    child: &mut Child,
-    output: ChildStdout,
-    mut reply: Vec<u8>,
-) -> Result<Vec<u8>, Failure> {
-    output
-        .take((MAX_RESPONSE + 1 - reply.len()) as u64)
-        .read_to_end(&mut reply)
-        .await?;
-    if reply.len() > MAX_RESPONSE || !child.wait().await?.success() {
-        return Err("Worker failed or exceeded its IPC limit".into());
-    }
-    Ok(reply)
 }
 
 async fn stop_worker(unit: &str, child: &mut Child) {
@@ -361,38 +433,8 @@ async fn exchange_inner(
             return Err("Worker terminated before receiving input".into());
         }
         within_deadline(deadline)?;
-        input.write_u32(wasm.len() as u32).await?;
-        input.write_u16(frame.len() as u16).await?;
-        input.write_all(wasm).await?;
-        input.write_all(frame).await?;
-        let mut reply = Vec::new();
-        if let Some(host) = host.as_mut() {
-            let mut calls = 0;
-            loop {
-                let tag = output.read_u8().await?;
-                if tag != HOST_EXCHANGE {
-                    reply.push(tag);
-                    break;
-                }
-                calls += 1;
-                if calls > 32 {
-                    return Err("Guest exceeded host call limit".into());
-                }
-                let length = usize::from(output.read_u16().await?);
-                if !(1..=host_abi::MAX_EXCHANGE).contains(&length) {
-                    return Err("Invalid host exchange length".into());
-                }
-                let mut bytes = vec![0; length];
-                output.read_exact(&mut bytes).await?;
-                let response = host.exchange(&bytes).await;
-                if !(1..=host_abi::MAX_EXCHANGE).contains(&response.len()) {
-                    return Err("Invalid host response length".into());
-                }
-                input.write_u16(response.len() as u16).await?;
-                input.write_all(&response).await?;
-                input.flush().await?;
-            }
-        }
+        let reply =
+            exchange_frames(&mut input, &mut output, wasm, frame, host.as_deref_mut()).await?;
         drop(input);
         let reply = finish_reply(&mut child, output, reply).await?;
         within_deadline(deadline)?;
@@ -404,6 +446,86 @@ async fn exchange_inner(
         stop_worker(&unit, &mut child).await;
     }
     result
+}
+
+async fn finish_reply(
+    child: &mut Child,
+    output: ChildStdout,
+    reply: Vec<u8>,
+) -> Result<Vec<u8>, Failure> {
+    let reply = read_worker_eof(output, reply).await?;
+    if !child.wait().await?.success() {
+        return Err("Worker launcher exited unsuccessfully".into());
+    }
+    Ok(reply)
+}
+
+async fn exchange_pipes(
+    mut input: impl tokio::io::AsyncWrite + Unpin,
+    mut output: impl tokio::io::AsyncRead + Unpin,
+    wasm: &[u8],
+    frame: &[u8],
+    host: Option<&mut HostInvocation<'_>>,
+) -> Result<Vec<u8>, Failure> {
+    let reply = exchange_frames(&mut input, &mut output, wasm, frame, host).await?;
+    drop(input);
+    read_worker_eof(output, reply).await
+}
+
+async fn exchange_frames(
+    input: &mut (impl tokio::io::AsyncWrite + Unpin),
+    output: &mut (impl tokio::io::AsyncRead + Unpin),
+    wasm: &[u8],
+    frame: &[u8],
+    mut host: Option<&mut HostInvocation<'_>>,
+) -> Result<Vec<u8>, Failure> {
+    input.write_u32(wasm.len() as u32).await?;
+    input.write_u16(frame.len() as u16).await?;
+    input.write_all(wasm).await?;
+    input.write_all(frame).await?;
+    let mut reply = Vec::new();
+    if let Some(host) = host.as_mut() {
+        let mut calls = 0;
+        loop {
+            let tag = output.read_u8().await?;
+            if tag != HOST_EXCHANGE {
+                reply.push(tag);
+                break;
+            }
+            calls += 1;
+            if calls > 32 {
+                return Err("Guest exceeded host call limit".into());
+            }
+            let length = usize::from(output.read_u16().await?);
+            if !(1..=host_abi::MAX_EXCHANGE).contains(&length) {
+                return Err("Invalid host exchange length".into());
+            }
+            let mut bytes = vec![0; length];
+            output.read_exact(&mut bytes).await?;
+            let response = host.exchange(&bytes).await;
+            if !(1..=host_abi::MAX_EXCHANGE).contains(&response.len()) {
+                return Err("Invalid host response length".into());
+            }
+            input.write_u16(response.len() as u16).await?;
+            input.write_all(&response).await?;
+            input.flush().await?;
+        }
+    }
+    Ok(reply)
+}
+
+async fn read_worker_eof(
+    output: impl tokio::io::AsyncRead + Unpin,
+    mut reply: Vec<u8>,
+) -> Result<Vec<u8>, Failure> {
+    output
+        .take((MAX_RESPONSE + 1 - reply.len()) as u64)
+        .read_to_end(&mut reply)
+        .await?;
+    if reply.len() > MAX_RESPONSE {
+        return Err("Worker exceeded its IPC limit".into());
+    }
+    Ok(reply)
 }
 
 async fn module_request(
@@ -443,8 +565,47 @@ async fn invoke_module(
     package: &Package,
     frame: &[u8],
     host: &mut HostInvocation<'_>,
+    key: [u8; 32],
+    cache: &mut Option<session::Session>,
+    cache_unavailable: &mut bool,
 ) -> Result<(String, Option<String>), Failure> {
-    let output = module_request(package, frame, Some(host)).await?;
+    let deadline = Instant::now() + TIMEOUT;
+    if cache.is_none() && !*cache_unavailable {
+        let probe_deadline = Instant::now() + Duration::from_millis(750);
+        match session::Session::start(probe_deadline).await {
+            Ok(session) => *cache = Some(session),
+            Err(_) => *cache_unavailable = true,
+        }
+    }
+    let output = if let Some(session) = cache.as_mut() {
+        let mode = if package.abi() == host_abi::VERSION {
+            ADVANCED_MODE
+        } else {
+            MODULE_MODE
+        };
+        let name = package.name();
+        let mut request = vec![mode, name.len() as u8];
+        request.extend_from_slice(name.as_bytes());
+        request.extend_from_slice(frame);
+        let module = session::Module {
+            name,
+            abi: package.abi(),
+            key,
+        };
+        let broker = (mode == ADVANCED_MODE).then_some(host);
+        let result = tokio::time::timeout_at(
+            deadline.into(),
+            session.run(module, package.wasm(), &request, broker, deadline),
+        )
+        .await
+        .unwrap_or_else(|_| Err("Worker timed out".into()));
+        if result.is_err() {
+            cache.take().expect("cache was present").stop().await;
+        }
+        result?
+    } else {
+        module_request(package, frame, Some(host)).await?
+    };
     match output.as_slice() {
         [0] => Ok((String::new(), None)),
         [MODULE_RESPONSE, frame @ ..] => {
@@ -521,6 +682,10 @@ fn isolated_network() -> io::Result<bool> {
 }
 
 pub(crate) fn serve() -> Result<(), Failure> {
+    serve_prepared(None)
+}
+
+fn serve_prepared(prepared: Option<&template::Prepared>) -> Result<(), Failure> {
     let mut out = io::stdout().lock();
     out.write_all(&[READY])?;
     out.flush()?;
@@ -529,7 +694,7 @@ pub(crate) fn serve() -> Result<(), Failure> {
     input.read_exact(&mut header)?;
     let size = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
     let length = usize::from(u16::from_be_bytes([header[4], header[5]]));
-    if size > MAX_ARTIFACT || length > MAX_REQUEST {
+    if size > MAX_ARTIFACT || length > MAX_REQUEST || (prepared.is_some() && size != 0) {
         return Err("Invalid echo worker IPC length".into());
     }
     let mut wasm = vec![0; size];
@@ -540,16 +705,18 @@ pub(crate) fn serve() -> Result<(), Failure> {
         return Err("Trailing echo worker IPC bytes".into());
     }
     let request = &frame[..length];
-    if size == 0 && length == 0 {
+    if size == 0 && length == 0 && prepared.is_none() {
         out.write_all(&[3])?;
-    } else if size == 0 {
+    } else if size == 0 && prepared.is_none() {
         return Err("missing worker artifact".into());
     } else if let [mode @ (MODULE_MODE | ADVANCED_MODE), name_len, fields @ ..] = request {
         let (name, frame) = fields
             .split_at_checked(usize::from(*name_len))
             .ok_or("invalid module IPC name length")?;
         let name = std::str::from_utf8(name)?;
-        if !valid_name(name) {
+        if !valid_name(name)
+            || prepared.is_some_and(|module| module.name != name || module.mode != *mode)
+        {
             return Err("invalid module IPC name".into());
         }
         let request = if frame.is_empty() {
@@ -585,12 +752,30 @@ pub(crate) fn serve() -> Result<(), Failure> {
                 input.read_exact(&mut response)?;
                 Ok(response)
             };
-            wasm::run_with_host(
-                &wasm,
+            if let Some(prepared) = prepared {
+                wasm::invoke(
+                    &prepared.module,
+                    &manifest,
+                    module_abi::BUFFER_SIZE,
+                    request,
+                    Some(&mut exchange),
+                )
+            } else {
+                wasm::run_with_host(
+                    &wasm,
+                    &manifest,
+                    module_abi::BUFFER_SIZE,
+                    request,
+                    Some(&mut exchange),
+                )
+            }
+        } else if let Some(prepared) = prepared {
+            wasm::invoke(
+                &prepared.module,
                 &manifest,
                 module_abi::BUFFER_SIZE,
                 request,
-                Some(&mut exchange),
+                None,
             )
         } else {
             wasm::run(&wasm, &manifest, module_abi::BUFFER_SIZE, request)
@@ -611,6 +796,9 @@ pub(crate) fn serve() -> Result<(), Failure> {
             if request.is_none() { VALIDATED } else { 0 },
         )?;
     } else {
+        if prepared.is_some() {
+            return Err("invalid cached module request".into());
+        }
         abi::decode(request).ok_or("Invalid echo worker request frame")?;
         let manifest = abi::manifest::<{ abi::manifest_size("echo") }>("echo");
         let reply =
