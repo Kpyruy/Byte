@@ -5,8 +5,10 @@ mod login;
 mod saved;
 mod saved_events;
 pub mod web;
+pub(crate) use limits::wait;
 pub use login::{login, relogin};
-pub use saved::{ListenMode, listen, reconcile};
+pub(crate) use saved::reply_request;
+pub use saved::{ListenMode, listen, listen_with_modules, reconcile};
 pub use saved_events::{
     Delivery, Dialog, Outcome, PAGE, RECOVERY_GAP, SavedEvent, SavedRecovery, SavedRevision,
     SendIntent,

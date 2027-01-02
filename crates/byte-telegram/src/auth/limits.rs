@@ -8,7 +8,7 @@ use grammers_client::{
     },
 };
 
-pub(super) fn wait(err: &RpcError, method: u32) -> Option<u32> {
+pub(crate) fn wait(err: &RpcError, method: u32) -> Option<u32> {
     if err.code != 420 {
         return None;
     }

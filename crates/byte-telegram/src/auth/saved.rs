@@ -368,8 +368,35 @@ async fn send_reply(
     let Some(intent) = queue.claim(owner, id)? else {
         return Ok(false);
     };
-    let request = SendMessage {
-        peer: match intent.peer {
+    let request = reply_request(id, intent.peer, intent.text, intent.random_id);
+    match timed(invoke(request)).await {
+        Ok(Ok(())) => queue.finish(owner, id, Outcome::Sent).map(|()| true),
+        Ok(Err(InvocationError::Rpc(e))) => {
+            if let Some(seconds) = wait(&e, SendMessage::CONSTRUCTOR_ID) {
+                queue.finish(owner, id, Outcome::Wait(seconds))?;
+                eprintln!("Telegram · Reply send paused for {seconds}s.");
+                return Err(
+                    "Telegram send limit reached. Pending reply saved for the next listen run",
+                );
+            }
+            if e.code >= 500 || e.name == "RANDOM_ID_DUPLICATE" {
+                return Err("OutcomeUnknown: send outcome unknown; run byte queue reconcile");
+            }
+            queue.finish(owner, id, Outcome::Rejected)?;
+            Err(error(InvocationError::Rpc(e)))
+        }
+        _ => Err("OutcomeUnknown: send outcome unknown; run byte queue reconcile"),
+    }
+}
+
+pub(crate) fn reply_request(
+    id: i32,
+    peer: Option<Dialog>,
+    text: String,
+    random_id: i64,
+) -> SendMessage {
+    SendMessage {
+        peer: match peer {
             Some(peer) => InputPeerUser {
                 user_id: peer.id,
                 access_hash: peer.access_hash,
@@ -377,8 +404,8 @@ async fn send_reply(
             .into(),
             None => InputPeerSelf {}.into(),
         },
-        message: intent.text,
-        random_id: intent.random_id,
+        message: text,
+        random_id,
         no_webpage: true,
         silent: false,
         background: false,
@@ -412,24 +439,6 @@ async fn send_reply(
         allow_paid_stars: None,
         suggested_post: None,
         rich_message: None,
-    };
-    match timed(invoke(request)).await {
-        Ok(Ok(())) => queue.finish(owner, id, Outcome::Sent).map(|()| true),
-        Ok(Err(InvocationError::Rpc(e))) => {
-            if let Some(seconds) = wait(&e, SendMessage::CONSTRUCTOR_ID) {
-                queue.finish(owner, id, Outcome::Wait(seconds))?;
-                eprintln!("Telegram · Reply send paused for {seconds}s.");
-                return Err(
-                    "Telegram send limit reached. Pending reply saved for the next listen run",
-                );
-            }
-            if e.code >= 500 || e.name == "RANDOM_ID_DUPLICATE" {
-                return Err("OutcomeUnknown: send outcome unknown; run byte queue reconcile");
-            }
-            queue.finish(owner, id, Outcome::Rejected)?;
-            Err(error(InvocationError::Rpc(e)))
-        }
-        _ => Err("OutcomeUnknown: send outcome unknown; run byte queue reconcile"),
     }
 }
 
@@ -545,12 +554,49 @@ fn one_shot_sent(sent: bool) -> Result<()> {
         .ok_or("no pong sent. That command was already processed")
 }
 
+async fn tick_before_wait(
+    modules: bool,
+    stop: impl Future<Output = Result<()>>,
+    tick: impl AsyncFnOnce() -> Result<bool>,
+) -> Result<Option<bool>> {
+    let worked = if modules {
+        tokio::select! {
+            biased;
+            result = stop => return result.map(|()| None),
+            result = tick() => result?,
+        }
+    } else {
+        false
+    };
+    Ok(Some(worked))
+}
+
 pub fn listen(
     bytes: &[u8],
     queue: &impl Delivery,
     mode: ListenMode,
     ready: impl FnOnce(),
     prefix: char,
+) -> Result<()> {
+    listen_with_modules(
+        bytes,
+        queue,
+        mode,
+        ready,
+        prefix,
+        |_, _| Ok(false),
+        async |_| Ok(false),
+    )
+}
+
+pub fn listen_with_modules(
+    bytes: &[u8],
+    queue: &impl Delivery,
+    mode: ListenMode,
+    ready: impl FnOnce(),
+    prefix: char,
+    modules_start: impl FnOnce(i64, i32) -> Result<bool>,
+    mut module_tick: impl AsyncFnMut(&crate::module_transport::SavedTransport) -> Result<bool>,
 ) -> Result<()> {
     let (api_id, owner, session) = decode(bytes)?;
     if queue.recovery(owner)?.blocked {
@@ -629,11 +675,14 @@ pub fn listen(
             ).await;
         }
         let mut after = queue.start(owner, start)?;
+        let modules = modules_start(owner, start)?;
         let mut latest = start;
         if latest > after {
             queue.observe(owner, latest)?;
         }
         ready();
+        let module_transport = crate::module_transport::SavedTransport::new(client.clone(), owner)
+            .map_err(|_| "invalid Saved Messages module owner")?;
         loop {
             let next = tokio::select! {
                 biased;
@@ -656,7 +705,14 @@ pub fn listen(
                     return Ok(());
                 }
             }
-            if advanced {
+            let Some(module_work) = tick_before_wait(modules, &mut stop, async || {
+                module_tick(&module_transport).await
+            })
+            .await?
+            else {
+                return Ok(());
+            };
+            if advanced || module_work {
                 continue;
             }
             let wake = async {
@@ -696,10 +752,21 @@ pub fn listen(
                     }
                 }
             };
-            let candidate = tokio::select! {
-                biased;
-                result = &mut stop => return result,
-                result = timeout(Duration::from_secs(30), wake) => result.ok().transpose()?.flatten(),
+            let idle = Instant::now() + Duration::from_secs(30);
+            tokio::pin!(wake);
+            let candidate = loop {
+                tokio::select! {
+                    biased;
+                    result = &mut stop => return result,
+                    result = &mut wake => break result?,
+                    _ = sleep_until(idle) => break None,
+                    _ = sleep(Duration::from_secs(1)), if modules => {}
+                }
+                tokio::select! {
+                    biased;
+                    result = &mut stop => return result,
+                    result = module_tick(&module_transport) => { result?; }
+                }
             };
             if let Some((input, peers)) = candidate {
                 let found = tokio::select! {
