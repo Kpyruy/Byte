@@ -25,14 +25,14 @@ fn claim(db: &Connection, scope: &str, nonce: &str, now: i64, expires: i64) -> R
     )? == 1)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct WebOwner {
     pub id: i64,
-    nonce: [u8; 24],
+    pub(super) nonce: [u8; 24],
 }
 
 impl WebOwner {
-    fn current(self, db: &Connection) -> Result<bool> {
+    pub(super) fn current(self, db: &Connection) -> Result<bool> {
         Ok(db
             .query_row("SELECT nonce FROM session WHERE id=1", [], |row| {
                 row.get::<_, [u8; 24]>(0)

@@ -68,7 +68,12 @@ fn storage_details(db: &DatabaseStatus) {
     } else {
         println!("Migration: stop traffic, back up, then run byte init");
     }
-    for (feature, minimum) in [("Installed modules", 8), ("Workflows", 9), ("Buttons", 11)] {
+    for (feature, minimum) in [
+        ("Installed modules", 8),
+        ("Workflows", 9),
+        ("Buttons", 11),
+        ("Saved Messages module grants", 12),
+    ] {
         let status = if db.schema >= minimum {
             "schema ready"
         } else {

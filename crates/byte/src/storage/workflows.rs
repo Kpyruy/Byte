@@ -17,10 +17,10 @@ impl std::error::Error for Full {}
 
 #[derive(Clone)]
 pub struct Draft {
-    deadline: i64,
+    pub(super) deadline: i64,
     dialog: bool,
-    body: String,
-    button_label: Option<String>,
+    pub(super) body: String,
+    pub(super) button_label: Option<String>,
 }
 
 impl Draft {

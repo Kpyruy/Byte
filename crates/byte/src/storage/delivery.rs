@@ -183,6 +183,10 @@ impl Delivery for Storage {
                     && event.revision == SavedRevision::New
                     && let Some(text) = event.input
                 {
+                    if !repair {
+                        super::live_modules::enqueue(&tx, account, event.id, config.prefix, &text)
+                            .map_err(|_| DB_ERROR)?;
+                    }
                     let input = commands::saved_input(account, event.id, text);
                     if let Some((command, _)) = commands::authorized(&input, account, config, false)
                     {

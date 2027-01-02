@@ -2,6 +2,7 @@ mod commands;
 mod cursor;
 mod delivery;
 mod installed_modules;
+pub mod live_modules;
 pub(crate) mod module_kv;
 mod session;
 pub mod web;
@@ -57,6 +58,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0009_workflows.sql"),
     include_str!("../migrations/0010_web.sql"),
     include_str!("../migrations/0011_workflow_buttons.sql"),
+    include_str!("../migrations/0012_live_modules.sql"),
 ];
 
 fn migrate(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
@@ -119,6 +121,15 @@ fn validate(db: &Connection) -> Result<()> {
     if version >= 11 {
         db.prepare("SELECT button_label FROM module_workflows")?;
     }
+    if version >= 12 {
+        db.prepare(
+            "SELECT name,account,nonce,generation,rights,bot,start_after FROM live_module_grants",
+        )?;
+        db.prepare("SELECT account,message_id,name,generation,args FROM live_module_jobs")?;
+        db.prepare("SELECT token,account,message_id,name,generation,bot,expires,prompt,label,state,bot_message,retry_at FROM live_module_buttons")?;
+        db.prepare("SELECT id,account,message_id,name,generation,random_id,body,retry_at FROM live_module_replies")?;
+        db.prepare("SELECT transport,identity,retry_at FROM live_module_waits")?;
+    }
     let status: String = db.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
     if status != "ok" {
         return Err("database integrity check failed".into());
@@ -169,6 +180,11 @@ fn create(dir: &Path, name: &str, source: Option<&Connection>) -> Result<()> {
     if let Some(src) = source {
         if Backup::new(src, &mut db)?.step(-1)? != StepResult::Done {
             return Err("database busy, snapshot incomplete".into());
+        }
+        if name == DATABASE
+            && db.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))? >= 12
+        {
+            db.execute("DELETE FROM live_module_grants", [])?;
         }
     } else {
         let tx = db.transaction()?;
