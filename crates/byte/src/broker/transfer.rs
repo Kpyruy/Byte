@@ -86,7 +86,7 @@ pub async fn spool(
     spool.finish()
 }
 
-pub(super) async fn download(telegram: &SavedTransport, id: i32) -> Result<usize, u8> {
+pub async fn download(telegram: &SavedTransport, id: i32) -> Result<usize, u8> {
     let mut spool = Spool::open().map_err(|_| wire::FAILED)?;
     telegram
         .download(id, async |chunk| {

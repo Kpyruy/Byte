@@ -23,6 +23,7 @@ pub(crate) mod modules;
 const USAGE: &str = "Usage: byte offline <message>
        byte offline --echo [message]
        byte module help
+       byte module live-enable NAME SHA256 RIGHTS [BOT_ID] | live-disable NAME
        byte init [data-dir]
        byte doctor [--details] [data-dir]
        byte doctor --worker [--details]
@@ -66,6 +67,9 @@ pub fn run() -> ExitCode {
                     println!("{text}");
                 }
             }),
+        (Some("module"), [action, ..]) if action == "live-enable" || action == "live-disable" => {
+            modules::live::configure(&args)
+        }
         (Some("module"), args) => modules::develop::run(args),
         (Some("init"), []) => Profile::from_env().and_then(|p| p.init()),
         (Some("doctor"), []) => doctor::profile(false),
@@ -288,8 +292,18 @@ fn listen(mode: ListenMode) -> Result<(), Box<dyn std::error::Error + Send + Syn
         .load_session(&profile.session_key(false)?)?
         .ok_or("missing session")?;
     db.upgrade()?;
+    let account = byte_telegram::auth::saved_owner(&bytes)?;
+    let wait = db.live_wait_remaining(false, account)?;
+    if wait > 0 {
+        return Err(format!(
+            "Telegram wait still active for {}s. Retry listen later",
+            wait.div_ceil(1000)
+        )
+        .into());
+    }
     let (prefix, _) = db.command_settings()?;
-    byte_telegram::auth::listen(
+    let mut modules = modules::Runtime::default();
+    byte_telegram::auth::listen_with_modules(
         &bytes,
         &db,
         mode,
@@ -304,6 +318,20 @@ fn listen(mode: ListenMode) -> Result<(), Box<dyn std::error::Error + Send + Syn
             }
         },
         prefix,
+        |account, latest| {
+            db.start_live_modules(account, latest)
+                .map_err(|_| "cannot start Saved Messages modules")
+        },
+        async |transport| match modules::live::tick(&db, &mut modules, transport).await {
+            Err(_)
+                if db
+                    .live_wait_remaining(false, account)
+                    .is_ok_and(|wait| wait > 0) =>
+            {
+                Err("Telegram wait still active. Retry listen later")
+            }
+            other => other.map_err(|_| "Saved Messages module processing failed"),
+        },
     )?;
     match mode {
         ListenMode::Once => println!("Byte · Sent pong to Saved Messages."),

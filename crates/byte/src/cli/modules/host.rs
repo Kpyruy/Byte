@@ -6,10 +6,11 @@ use byte::{
         transfer::MediaStream,
     },
     modules::Rights,
-    storage::{ModuleCall, Storage, workflows::Draft},
+    storage::{ModuleCall, Storage, web::WebOwner, workflows::Draft},
 };
 use byte_protocol::host_abi::{self as wire, Handle};
 use byte_telegram::fake;
+use byte_telegram::module_transport::{CopyError, SavedMedia, SavedTransport};
 use std::time::Duration;
 
 pub(crate) struct HostInvocation<'a> {
@@ -24,6 +25,20 @@ pub(crate) struct HostInvocation<'a> {
     rights: Rights,
     draft: Option<Draft>,
     event: Option<(u8, &'a str, &'a str)>,
+    live: Option<Live<'a>>,
+}
+
+struct Live<'a> {
+    session: WebOwner,
+    transport: Option<&'a SavedTransport>,
+    rights: u8,
+    copied: bool,
+    downloaded: bool,
+    opened: bool,
+    stream: Option<SavedMedia>,
+    buffer: std::io::Cursor<Vec<u8>>,
+    remaining: usize,
+    media_failure: Option<u8>,
 }
 
 impl<'a> HostInvocation<'a> {
@@ -51,7 +66,164 @@ impl<'a> HostInvocation<'a> {
             rights: call.package().rights(),
             draft: None,
             event,
+            live: None,
         }
+    }
+
+    pub(super) fn for_saved(
+        mut self,
+        session: WebOwner,
+        rights: u8,
+        transport: Option<&'a SavedTransport>,
+    ) -> Self {
+        self.owner.account = session.id;
+        self.owner.chat = session.id;
+        self.live = Some(Live {
+            session,
+            transport,
+            rights,
+            copied: false,
+            downloaded: false,
+            opened: false,
+            stream: None,
+            buffer: std::io::Cursor::default(),
+            remaining: 6144,
+            media_failure: None,
+        });
+        self
+    }
+
+    async fn saved_media(&mut self, op: u8, bytes: &[u8]) -> std::result::Result<Vec<u8>, u8> {
+        let bit = if matches!(op, wire::MEDIA_OPEN | wire::MEDIA_NEXT) {
+            wire::RIGHT_MEDIA_READ
+        } else {
+            wire::RIGHT_COPY
+        };
+        let live = self.live.as_mut().ok_or(wire::DENIED)?;
+        let account = self.owner.account;
+        if op == wire::MEDIA_NEXT
+            && let Some(error) = live.media_failure
+        {
+            return Err(error);
+        }
+        if live.rights & bit == 0
+            || !self
+                .db
+                .live_module_current(
+                    live.session,
+                    self.owner.module.clone(),
+                    self.owner.generation,
+                    bit,
+                )
+                .map_err(|_| wire::FAILED)?
+            || self
+                .db
+                .live_wait_remaining(false, account)
+                .map_err(|_| wire::FAILED)?
+                != 0
+        {
+            return Err(wire::DENIED);
+        }
+        let id = if op == wire::MEDIA_NEXT {
+            if !bytes.is_empty() {
+                return Err(wire::INVALID);
+            }
+            0
+        } else {
+            media_id(bytes)?
+        };
+        if op == wire::MEDIA_OPEN && std::mem::replace(&mut live.opened, true) {
+            return Err(wire::LIMIT);
+        }
+        if op == wire::COPY && std::mem::replace(&mut live.copied, true) {
+            return Err(wire::LIMIT);
+        }
+        if op == wire::DOWNLOAD && std::mem::replace(&mut live.downloaded, true) {
+            return Err(wire::LIMIT);
+        }
+        let Some(transport) = live.transport else {
+            return match op {
+                wire::MEDIA_OPEN => {
+                    self.media
+                        .open(self.history.media_bytes(id).ok_or(wire::MISSING)?)?;
+                    Ok(Vec::new())
+                }
+                wire::MEDIA_NEXT => Ok(self.media.next_chunk()?.unwrap_or_default()),
+                _ => module_transport::request(self.history, |_| true, op, bytes).await,
+            };
+        };
+        let operation = async {
+            match op {
+                wire::COPY => transport
+                    .copy_media(id)
+                    .await
+                    .map(|id| id.to_le_bytes().to_vec())
+                    .map_err(|error| match error {
+                        CopyError::SourceUnavailable => wire::FAILED,
+                        CopyError::OutcomeUnknown => wire::OUTCOME_UNKNOWN,
+                    }),
+                wire::DOWNLOAD => byte::broker::transfer::download(transport, id)
+                    .await
+                    .map(|n| (n as u32).to_le_bytes().to_vec()),
+                wire::MEDIA_OPEN => {
+                    live.stream = Some(transport.open_media(id).await.map_err(|_| wire::FAILED)?);
+                    Ok(Vec::new())
+                }
+                wire::MEDIA_NEXT => {
+                    use std::io::Read;
+                    if !live.opened {
+                        return Err(wire::MISSING);
+                    }
+                    if live.buffer.position() as usize == live.buffer.get_ref().len() {
+                        let Some(stream) = live.stream.as_mut() else {
+                            return Ok(Vec::new());
+                        };
+                        match transport
+                            .next_media(stream)
+                            .await
+                            .map_err(|_| wire::FAILED)?
+                        {
+                            Some(data) => live.buffer = std::io::Cursor::new(data),
+                            None => {
+                                live.stream = None;
+                                return Ok(Vec::new());
+                            }
+                        }
+                    }
+                    if live.remaining == 0 {
+                        return Err(wire::LIMIT);
+                    }
+                    let mut chunk = vec![0; wire::MEDIA_READ_CHUNK.min(live.remaining)];
+                    let n = live.buffer.read(&mut chunk).map_err(|_| wire::FAILED)?;
+                    chunk.truncate(n);
+                    live.remaining -= n;
+                    Ok(chunk)
+                }
+                _ => Err(wire::INVALID),
+            }
+        };
+        let result = tokio::time::timeout(Duration::from_millis(1250), operation)
+            .await
+            .unwrap_or(Err(if op == wire::COPY {
+                wire::OUTCOME_UNKNOWN
+            } else {
+                wire::FAILED
+            }));
+        if let Err(status) = &result
+            && matches!(op, wire::MEDIA_OPEN | wire::MEDIA_NEXT)
+        {
+            live.stream = None;
+            live.buffer = std::io::Cursor::default();
+            live.media_failure = Some(*status);
+        }
+        let wait = transport.take_wait();
+        if wait > 0 {
+            self.db
+                .live_wait(false, account, wait)
+                .map_err(|_| wire::FAILED)?;
+            return Err(wire::FAILED);
+        }
+        result
     }
 
     pub(crate) async fn exchange(&mut self, message: &[u8]) -> Vec<u8> {
@@ -89,6 +261,28 @@ impl<'a> HostInvocation<'a> {
 
     async fn request(&mut self, message: &[u8]) -> std::result::Result<Vec<u8>, u8> {
         let (&op, bytes) = message.split_first().ok_or(wire::INVALID)?;
+        if let Some(live) = &self.live {
+            let bit = match op {
+                wire::COPY | wire::DOWNLOAD | wire::MEDIA_OPEN | wire::MEDIA_NEXT => {
+                    return self.saved_media(op, bytes).await;
+                }
+                wire::BUTTON | wire::EVENT => wire::RIGHT_WORKFLOW,
+                _ => return Err(wire::DENIED),
+            };
+            if live.rights & bit == 0
+                || !self
+                    .db
+                    .live_module_current(
+                        live.session,
+                        self.owner.module.clone(),
+                        self.owner.generation,
+                        bit,
+                    )
+                    .map_err(|_| wire::FAILED)?
+            {
+                return Err(wire::DENIED);
+            }
+        }
         let right = match op {
             wire::START_TIMER | wire::WAIT | wire::JOIN | wire::NEXT_COMPLETED | wire::CANCEL => {
                 wire::RIGHT_OPERATIONS
@@ -171,10 +365,7 @@ impl<'a> HostInvocation<'a> {
                 Ok(self.operations.cancel(&self.owner, &handles).await)
             }
             wire::MEDIA_OPEN => {
-                let id = i32::from_le_bytes(bytes.try_into().map_err(|_| wire::INVALID)?);
-                if id <= 0 {
-                    return Err(wire::INVALID);
-                }
+                let id = media_id(bytes)?;
                 // Streams use the original synthetic chat history, scoped by this invocation.
                 let data = self.history.media_bytes(id).ok_or(wire::MISSING)?;
                 self.media.open(data)?;
@@ -221,6 +412,11 @@ impl<'a> HostInvocation<'a> {
             _ => Err(wire::INVALID),
         }
     }
+}
+
+fn media_id(bytes: &[u8]) -> std::result::Result<i32, u8> {
+    let id = i32::from_le_bytes(bytes.try_into().map_err(|_| wire::INVALID)?);
+    (id > 0).then_some(id).ok_or(wire::INVALID)
 }
 
 fn workflow_text(bytes: &[u8]) -> std::result::Result<&str, u8> {

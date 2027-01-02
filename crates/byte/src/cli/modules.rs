@@ -2,6 +2,7 @@ use super::RunDisk;
 pub(super) mod develop;
 mod history;
 mod host;
+pub(super) mod live;
 mod trial_https;
 use history::History;
 pub(crate) use host::HostInvocation;
