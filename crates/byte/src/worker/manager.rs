@@ -55,6 +55,9 @@ macro_rules! sd_bus_api {
 }
 
 sd_bus_api! {
+    sd_notify: unsafe extern "C" fn(c_int, *const c_char) -> c_int,
+    sd_notify_barrier: unsafe extern "C" fn(c_int, u64) -> c_int,
+
     sd_bus_new: unsafe extern "C" fn(*mut Bus) -> c_int,
     sd_bus_unref: unsafe extern "C" fn(Bus) -> Bus,
     sd_bus_set_address: unsafe extern "C" fn(Bus, *const c_char) -> c_int,
@@ -100,14 +103,28 @@ fn status(result: c_int) -> io::Result<c_int> {
     Ok(result)
 }
 
+fn api() -> Result<&'static Api, Failure> {
+    static API: OnceLock<Option<Api>> = OnceLock::new();
+    API.get_or_init(Api::load)
+        .as_ref()
+        .ok_or_else(|| "Worker manager library unavailable".into())
+}
+
+pub(super) fn watchdog(barrier: bool) -> Result<(), Failure> {
+    let api = api()?;
+    // SAFETY: Fixed C message and a finite microsecond timeout.
+    if unsafe { (api.sd_notify)(0, c"WATCHDOG=1".as_ptr()) } <= 0
+        || (barrier && unsafe { (api.sd_notify_barrier)(0, 100_000) } <= 0)
+    {
+        return Err("systemd worker watchdog heartbeat or barrier failed".into());
+    }
+    Ok(())
+}
+
 impl Connection {
     fn connect(deadline: Instant) -> Result<Self, Failure> {
         time_left(deadline)?;
-        static API: OnceLock<Option<Api>> = OnceLock::new();
-        let api = API
-            .get_or_init(Api::load)
-            .as_ref()
-            .ok_or("Worker manager library unavailable")?;
+        let api = api()?;
         let uid = geteuid().as_raw();
         let address = CString::new(format!("unix:path=/run/user/{uid}/systemd/private"))?;
         let mut bus = ptr::null_mut();
@@ -369,17 +386,16 @@ fn time_left(deadline: Instant) -> Result<std::time::Duration, Failure> {
         .ok_or_else(|| "Worker manager query timed out".into())
 }
 
-struct Job {
-    unit: String,
-    deadline: Instant,
-    slot: SemaphorePermit<'static>,
-    reply: oneshot::Sender<Result<(), Failure>>,
-}
+type Job = Box<dyn FnOnce() + Send>;
 
-pub(super) async fn check(unit: &str, deadline: Instant) -> Result<(), Failure> {
+async fn submit<T: Send + 'static>(
+    deadline: Instant,
+    work: impl FnOnce() -> Result<T, Failure> + Send + 'static,
+) -> Result<T, Failure> {
     static SLOT: Semaphore = Semaphore::const_new(1);
     static LANE: OnceLock<Option<mpsc::SyncSender<Job>>> = OnceLock::new();
-    let slot = tokio::time::timeout_at(deadline.into(), SLOT.acquire()).await??;
+    let slot: SemaphorePermit<'static> =
+        tokio::time::timeout_at(deadline.into(), SLOT.acquire()).await??;
     time_left(deadline)?;
     let lane = LANE
         .get_or_init(|| {
@@ -388,16 +404,8 @@ pub(super) async fn check(unit: &str, deadline: Instant) -> Result<(), Failure> 
             std::thread::Builder::new()
                 .name("byte-manager".into())
                 .spawn(move || {
-                    while let Ok(Job {
-                        unit,
-                        deadline,
-                        slot,
-                        reply,
-                    }) = receive.recv()
-                    {
-                        let result = check_once(&unit, deadline);
-                        drop(slot);
-                        let _ = reply.send(result);
+                    while let Ok(job) = receive.recv() {
+                        job();
                     }
                 })
                 .ok()?;
@@ -406,14 +414,18 @@ pub(super) async fn check(unit: &str, deadline: Instant) -> Result<(), Failure> 
         .as_ref()
         .ok_or("Worker manager thread unavailable")?;
     let (reply, result) = oneshot::channel();
-    lane.try_send(Job {
-        unit: unit.into(),
-        deadline,
-        slot,
-        reply,
-    })
+    lane.try_send(Box::new(move || {
+        let value = time_left(deadline).and_then(|_| work());
+        drop(slot);
+        let _ = reply.send(value);
+    }))
     .map_err(|_| "Worker manager thread unavailable")?;
     tokio::time::timeout_at(deadline.into(), result).await??
+}
+
+pub(super) async fn check(unit: &str, deadline: Instant) -> Result<(), Failure> {
+    let unit = unit.to_owned();
+    submit(deadline, move || check_once(&unit, deadline)).await
 }
 
 fn check_once(unit: &str, deadline: Instant) -> Result<(), Failure> {
@@ -448,3 +460,28 @@ fn check_unit(connection: &Connection, unit: &str) -> Result<(), Failure> {
 #[cfg(all(test, byte_local_tests))]
 #[path = "../../tests/unit/worker_manager.rs"]
 mod tests;
+
+pub(super) async fn supervisor(
+    unit: String,
+    pid: String,
+    invocation: String,
+    deadline: Instant,
+) -> Result<String, Failure> {
+    submit(deadline, move || {
+        let connection = Connection::connect(deadline)?;
+        connection.authenticate()?;
+        let object = connection.unit(&CString::new(unit.as_str())?)?;
+        let current = connection.snapshot(&object)?;
+        let path = current.path.to_str()?;
+        group_path(path, &unit)?;
+        if current.pid.as_raw_pid().to_string() != pid
+            || format!("{:032x}", u128::from_be_bytes(current.invocation)) != invocation
+            || connection.snapshot(&object)? != current
+        {
+            return Err("worker supervisor identity changed".into());
+        }
+        connection.remaining()?;
+        Ok(path.to_owned())
+    })
+    .await
+}
