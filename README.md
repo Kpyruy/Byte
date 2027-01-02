@@ -81,8 +81,8 @@ byte offline .ping
 
 Choose one sign-in method in the Telegram account section. Once
 `byte status` confirms authorization, `byte listen` accepts live commands.
-The installed Wasm workflow host uses `byte run` with local stdin.
-It does not dispatch installed modules on the Telegram listener.
+Use `byte run` to test installed Wasm modules with local stdin. To enable
+an installed module for Saved Messages, grant it live access separately.
 
 ### Optional user service
 
@@ -160,15 +160,14 @@ with the listener stopped.
 | --- | --- | --- |
 | 1 | `offline --echo` | Local example with no imports |
 | 2 | Signed package in `run` | Reply and approved record access |
-| 3 | Signed package in `run` or developer trial | Broker calls with explicit rights, durable steps on the installed host only |
+| 3 | Signed package in `run`, developer trial or explicitly enabled in `listen` | Broker calls with explicit rights. Live access is limited to Saved Messages media and private helper buttons. |
 
 **0.1.0, unreleased.** The workspace includes Telegram sign-in and Saved
 Messages commands, isolated signed modules, SQLite recovery, the optional
-helper and two embedded web interfaces. Database schema 11 adds one-use
-workflow buttons. The current limits include 64 publisher bindings and
+helper and two embedded web interfaces. Database schema 12 adds live module
+grants, queues and wait state. The current limits include 64 publisher bindings and
 8 MiB per media transfer. The 1 GiB experiment used a separate build.
 HTTP trials require explicit approval for one origin and guest digest.
-Local module buttons and synthetic media do not operate on live chats.
 
 **Security reports.** Use the repository's private vulnerability reporting
 form if available. Otherwise request a private contact from the maintainer
@@ -732,6 +731,24 @@ workflow steps behind when the worker exits. A permitted record replacement and 
 commit together before the reply is printed. The host prefixes every guest
 reply with `[module NAME]`.
 
+On supported Linux x86-64 systems, Byte can reuse a compiled module in a
+separate worker template. Each invocation gets its own process, an empty
+Wasmi Store and a fresh cgroup with the same 64 MiB, zero-swap and eight-task
+limits. The supervisor caches up to two templates, each with a separate
+8 MiB and four-task limit. It evicts the least recently used template at
+capacity and removes idle templates after five seconds. The cache keeps
+compiled code only. It also checks the approved package, module generation
+and current authorization before reusing a template.
+
+The cache requires cgroup v2 delegation, pidfs, PIDFD credential passing,
+seccomp and Bubblewrap descriptor mounts. When its supervisor cannot start,
+Byte uses the one-use worker for the session. A failure during an invocation
+discards its output. Byte does not retry it on another worker. Sandboxes
+for different templates have separate namespaces. An invocation shares
+its template's namespaces and uses a stricter syscall filter, a separate
+address space and independent resource limits. Staging and
+`byte doctor --worker` use the one-use worker.
+
 Packages, records, permissions and publisher trust are part of SQLite
 backup and restore. Restoring a snapshot also restores the trust decisions
 and rollback snapshot captured at backup time. Purging affects the live
@@ -852,8 +869,8 @@ that closes on completion, transfer error or cancellation. The trusted
 Telegram adapter supports Saved Messages photo and document copy using
 Telegram's existing media reference, and download up to 8 MiB. A copy whose
 send result is uncertain returns a distinct status and the broker does not
-retry it automatically. The live Telegram commands do not call the module
-broker. The guest receives no session, file paths, URLs or SQL access.
+retry it automatically. The guest receives no session, file paths, URLs or
+SQL access.
 
 `media.read` grants byte access independently of `media.copy`. A guest can
 open one existing synthetic media item (up to 2,048 bytes) per invocation.
@@ -1029,7 +1046,7 @@ target/debug/byte doctor "$root/restored"
 ```
 
 `init` creates a SQLite settings database in WAL mode or checks an existing
-one and upgrades older schemas to v11 in a transaction. Run `init` before
+one and upgrades older schemas to v12 in a transaction. Run `init` before
 using local module controls on an older profile. `doctor` checks permissions, schema
 version, WAL mode and database integrity. It prints `ok` on success. Directories require mode 0700 and
 database files require 0600.
@@ -1126,6 +1143,36 @@ After login, `byte listen` listens until Ctrl+C or SIGTERM. It replies to
 the original message. Groups, channels, messages from other people, edits,
 forwards and bot-mediated commands do not execute. Both listening modes
 finish an in-flight send before stopping and retain later pending replies.
+
+### Live modules in Saved Messages
+
+Run `byte init`, then use `byte run` to install and activate a signed ABI v3
+package. With the listener stopped, grant the active package live access.
+
+```sh
+byte module live-enable NAME SHA256 media.copy,media.read
+byte listen
+```
+
+Supply the exact active package digest for `SHA256` and grant only the rights
+the module needs. To allow private helper buttons as well, include `workflow`
+in the comma-separated rights and append the numeric `BOT_ID` after them.
+Run `byte helper` with that bot's credential and use its private chat as the
+profile owner. Callbacks are single-use and bound to the owner, bot, original
+button message, package generation and expiration time.
+
+- `media.copy` permits copying existing Saved Messages photos and documents
+  to Saved Messages or downloading up to 8 MiB through an anonymous host file.
+- `media.read` permits one open media stream per invocation, up to 256 bytes
+  per read and 6,144 bytes total. An external media operation has a 1,250 ms
+  timeout and is also subject to the worker deadline.
+- `workflow` permits private helper buttons. Live modules have no access to
+  HTTPS, raw TL, history, offline records, reminders or text dialogs.
+
+The grant is tied to the saved authorization and active package generation.
+Run `byte module live-disable NAME` with the listener stopped to revoke it.
+Restoring a database clears live grants and queues while retaining installed
+packages. A send with an unknown result is never retried automatically.
 
 ### Allowed private dialogs
 
