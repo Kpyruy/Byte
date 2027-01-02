@@ -23,6 +23,11 @@ pub(super) fn run_with_host<'a>(
     request: Option<&[u8]>,
     host: Option<&'a mut Exchange<'a>>,
 ) -> Result<Option<Vec<u8>>, Failure> {
+    let module = compile(bytes, expected_manifest)?;
+    invoke(&module, expected_manifest, buffer_size, request, host)
+}
+
+pub(super) fn compile(bytes: &[u8], expected_manifest: &[u8]) -> Result<Module, Failure> {
     let contract = if expected_manifest.starts_with(&abi::VERSION.to_le_bytes()) {
         "echo"
     } else {
@@ -60,6 +65,62 @@ pub(super) fn run_with_host<'a>(
         return Err(format!("Invalid or incompatible {contract} manifest").into());
     }
 
+    Ok(module)
+}
+
+pub(super) fn check_module_contract(module: &Module, advanced: bool) -> Result<(), Failure> {
+    use wasmi::{ExternType, ValType};
+
+    let valid_func = |kind, params: &[ValType]| match kind {
+        ExternType::Func(function) => {
+            function.params() == params && function.results() == [ValType::I32]
+        }
+        _ => false,
+    };
+    for (name, params) in [
+        ("byte_buffer", &[][..]),
+        ("byte_invoke", &[ValType::I32][..]),
+    ] {
+        if !module
+            .get_export(name)
+            .is_some_and(|kind| valid_func(kind, params))
+        {
+            return Err("invalid template function export".into());
+        }
+    }
+    if !matches!(
+        module.get_export("memory"),
+        Some(ExternType::Memory(memory)) if !memory.is_64() && memory.minimum() <= 32
+    ) {
+        return Err("invalid template memory export".into());
+    }
+    let mut imports = module.imports();
+    if let Some(import) = imports.next()
+        && (!advanced
+            || import.module() != "byte"
+            || import.name() != "exchange"
+            || !valid_func(import.ty().clone(), &[ValType::I32, ValType::I32])
+            || imports.next().is_some())
+    {
+        return Err("invalid template import".into());
+    }
+    Ok(())
+}
+
+pub(super) fn invoke<'a>(
+    module: &Module,
+    expected_manifest: &[u8],
+    buffer_size: usize,
+    request: Option<&[u8]>,
+    host: Option<&'a mut Exchange<'a>>,
+) -> Result<Option<Vec<u8>>, Failure> {
+    let contract = if expected_manifest.starts_with(&abi::VERSION.to_le_bytes()) {
+        "echo"
+    } else {
+        "module"
+    };
+    let advanced = expected_manifest.starts_with(&host_abi::VERSION.to_le_bytes());
+    let engine = module.engine();
     let limits = StoreLimitsBuilder::new()
         .instances(1)
         .memories(1)
@@ -68,31 +129,30 @@ pub(super) fn run_with_host<'a>(
         .table_elements(256)
         .build();
     let _active = ActiveStore::new();
-    let mut store = Store::new(&engine, (limits, None));
+    let mut store = Store::new(engine, (limits, None));
     store.limiter(|state| &mut state.0);
     store
         .set_fuel(100_000)
         .map_err(|_| "Could not set guest fuel budget")?;
-    let mut linker = Linker::new(&engine);
+    let mut linker = Linker::new(engine);
     if advanced {
         linker.func_wrap("byte", "exchange", exchange)?;
     }
-    let instance =
-        linker
-            .instantiate_and_start(&mut store, &module)
-            .map_err(|error| match error.kind() {
-                ErrorKind::Memory(_)
-                | ErrorKind::Instantiation(InstantiationError::FailedToInstantiateMemory(_))
-                | ErrorKind::Instantiation(InstantiationError::TooManyMemories) => {
-                    "Guest memory allocation failed"
-                }
-                ErrorKind::Table(_)
-                | ErrorKind::Instantiation(InstantiationError::FailedToInstantiateTable(_))
-                | ErrorKind::Instantiation(InstantiationError::TooManyTables) => {
-                    "Guest table allocation failed"
-                }
-                _ => "Guest instantiation failed",
-            })?;
+    let instance = linker
+        .instantiate_and_start(&mut store, module)
+        .map_err(|error| match error.kind() {
+            ErrorKind::Memory(_)
+            | ErrorKind::Instantiation(InstantiationError::FailedToInstantiateMemory(_))
+            | ErrorKind::Instantiation(InstantiationError::TooManyMemories) => {
+                "Guest memory allocation failed"
+            }
+            ErrorKind::Table(_)
+            | ErrorKind::Instantiation(InstantiationError::FailedToInstantiateTable(_))
+            | ErrorKind::Instantiation(InstantiationError::TooManyTables) => {
+                "Guest table allocation failed"
+            }
+            _ => "Guest instantiation failed",
+        })?;
     let memory = instance
         .get_memory(&store, "memory")
         .ok_or("Missing guest memory")?;
